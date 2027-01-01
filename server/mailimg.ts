@@ -18,6 +18,8 @@ import https from 'node:https';
 import net from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { blockedAddress } from './netaddr.ts';
+import { decodeEntities } from '../kit/lib/mailtext.mjs';
+import { cssUrlRule } from '../web/urlfind.ts';
 
 export const MAIL_IMG = '/mailimg/';
 export const MAX_BYTES = 8 * 1024 * 1024;
@@ -53,9 +55,6 @@ export function checkPath(person: string | null, path: string): string | null {
   return got.length === want.length && crypto.timingSafeEqual(got, want) ? address : null;
 }
 
-const ENTITIES: Record<string, string> = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>', '#38': '&', '#x26': '&', '#39': "'", '#34': '"' };
-const unentity = (s: string) => s.replace(/&(amp|quot|apos|lt|gt|#38|#x26|#39|#34);/gi, (_, e: string) => ENTITIES[e.toLowerCase()] ?? _);
-
 /** URLs from an HTML `srcset` value, keeping commas inside CDN paths (e.g. `w_400,q_80/hero.jpg 400w`). */
 function srcsetUrls(value: string): string[] {
   const out: string[] = [];
@@ -80,13 +79,13 @@ function srcsetUrls(value: string): string[] {
 export function imageLinks(person: string | null, html: string): Record<string, string> {
   const found = new Set<string>();
   const add = (raw: string) => {
-    const a = unentity(raw.trim());
+    const a = decodeEntities(raw.trim());
     if (/^(https?:)?\/\//i.test(a) && a.length <= 4000) found.add(a);
   };
   html = html.replace(/<!--[\s\S]*?-->/g, ''); // never what a comment holds
   for (const m of html.matchAll(/\b(?:src|background|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi)) add(m[1] ?? m[2] ?? m[3] ?? '');
   for (const m of html.matchAll(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) for (const u of srcsetUrls(m[1] ?? m[2] ?? '')) add(u);
-  for (const m of html.matchAll(/url\(\s*(?:&quot;|&#34;|&apos;|&#39;|["'])?\s*((?:https?:)?\/\/(?:[^()"'\s]|\([^()"'\s]*\))+?)\s*(?:&quot;|&#34;|&apos;|&#39;|["'])?\s*\)/gi)) add(m[1]);
+  for (const m of html.matchAll(cssUrlRule())) add(m[1] ?? m[2] ?? m[3] ?? '');
   const out: Record<string, string> = {};
   for (const a of [...found].slice(0, MAX_LINKS)) out[a] = imagePath(person, a.startsWith('//') ? `https:${a}` : a);
   return out;

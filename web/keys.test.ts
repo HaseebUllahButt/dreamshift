@@ -41,6 +41,8 @@ test("numberKey: the digit typed, or the key's position on a layout that types d
   assert.equal(numberKey({ key: "4", code: "Numpad4" }), 4);
   assert.equal(numberKey({ key: "à", code: "Digit0" }), null);
   assert.equal(numberKey({ key: "a", code: "KeyQ" }), null);
+  assert.equal(numberKey({ key: "!", code: "Digit1", shiftKey: true }), null, "⇧1 on a US keyboard");
+  assert.equal(numberKey({ key: "1", code: "Digit1", shiftKey: true }), 1, "⇧1 on AZERTY");
 });
 
 test("isMacLike: Mac, iPhone and iPad have ⌘; Windows, Linux and Android do not", () => {
@@ -87,6 +89,16 @@ test("ariaKeys: a key hint as aria-keyshortcuts, ⌘ is Meta on the Mac and Cont
 
 test("ariaKeys: no attribute for no hint, a modifier alone or text that is no single key", () => {
   for (const h of [undefined, null, false, "", "  ", "⇧", "⌘", "1–9", "Open", "J K", "G T", "⇧ D, I"] as Parameters<typeof ariaKeys>[0][]) assert.equal(ariaKeys(h, true), undefined, String(h));
+});
+
+test("ariaKeys: forward delete (⌦), Tab word hints (⌃Tab), and minus (-) (#9091)", () => {
+  assert.equal(ariaKeys("⌦", true), "Delete");
+  assert.equal(ariaKeys("⇧⌦", true), "Shift+Delete");
+  assert.equal(ariaKeys("Tab", true), "Tab");
+  assert.equal(ariaKeys("⌃Tab", true), "Control+Tab");
+  assert.equal(ariaKeys("-", true), "-");
+  assert.equal(ariaKeys("⌘-", true), "Meta+-");
+  assert.equal(ariaKeys("⌘-", false), "Control+-");
 });
 
 test("AltGr characters are typing, not Ctrl shortcuts (Windows reports AltGr as Ctrl+Alt)", () => {

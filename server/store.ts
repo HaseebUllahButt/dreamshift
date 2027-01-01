@@ -55,7 +55,7 @@ export type Pending = 'ask' | 'done' | 'reply' | 'stopped' | 'error' | 'limit' |
  *  itself as the agent's new page (web `pageToOpen`, the phones' `PreviewSeen.unseen`). */
 export type LocalBrowserPage = { url: string; label: string; at: number; path?: string; rev?: number; byPerson?: true };
 
-export type HeldPrompt = { text: string; evIds: string[]; keep?: HeldPrompt[]; note?: boolean };
+export type HeldPrompt = { text: string; evIds: string[]; keep?: HeldPrompt[]; note?: boolean; /** the card this message answers, waiting for a fresh run to end */ askId?: string };
 export type HeldTurn = {
   by?: UserBy;
   who?: string;
@@ -419,7 +419,7 @@ export type ChatEvent = { id: string; at: number; hidden?: 'rewound' | 'cancelle
   | { kind: 'tool'; name: string; summary: string; input: string; result?: string; isError?: boolean; /** where the call stands, as the engine said (shared/items/chatitem.ts); none: from result and isError */ status?: ItemStatus; /** a shell command's exit code, as the engine said */ exitCode?: number; file?: string; added?: number; removed?: number; /** a subagent's step: its progress, copied from task.subagents (web/stepsub.ts) */ sub?: StepSub; /** edits: the branch the file's checkout was on at the edit (null: detached or unknown; streams.ts) */ branch?: string | null } & ToolItemFields
   /** A decision stack (stack.ts, docs/cards.md "Decision stack"): many prepared decisions the person goes through one after the other. */
   | ({ kind: 'stack' } & Stack)
-  | { kind: 'ask'; question: string; context?: string; options: Option[]; /** the person may tick several options and send them together (else one choice) */ multi?: boolean; /** more questions on the same card, one page each (web/multiask.ts) */ more?: { question: string; options: Option[]; multi?: boolean }[]; /** a small next-step box: one action and Not now (ask_user `offer`) */ offer?: boolean; /** the card asks for a written answer: a text field first, options below as suggestions */ input?: { placeholder?: string }; /** a small form in the card: values only the person has (ask_user `fields`) */ fields?: CardField[]; links: Link[]; commands: Command[]; media?: string[]; /** questions on the card and their answers (cardqa.ts) */ qa?: CardQuestion[]; answered?: boolean; /** the orchestrator answered it, not the person (they never saw it): the card says "Answered by Dreamshift" */ byOrchestrator?: boolean; /** server mode: a sign-in page for the live view */ browser?: string; /** a passkey OK on a page of another site, opened in-app (approval.ts) */ approval?: Approval; /** Dreamshift checks by itself whether the step worked and then answers the card (cardwatch.ts) */ watch?: CardWatch; proposal?: Proposal; /** A proposal's option the person picked (its index): the folded card shows its label (web/dock.ts foldLine) */ chosen?: number; /** A tickbox under the options (a blocked-site card's Report to Dreamshift, siteblock.ts): the person's own click sets it (`card-tick`) */ tick?: { label: string; on: boolean; hint?: string }; /** An agent's issue text for GitHub (bugreport.ts offerDraft): Dreamshift answers its Send (the person's approval) */ report?: string; /** ask_user: the orchestrator still decides whether it answers in the person's place; not shown as waiting yet */ deciding?: boolean; /** The agent closed it because it no longer applies (close_question, a done report): why */ closed?: string; /** Mac commands approved but not done: index → queued (waits for the Mac) or running */ mac?: Record<number, { state: 'queued' | 'running'; by: string }>; /** run_on_mac's "Waits for your computer" card: its one job's result answers it, whatever the exit code */ macJob?: boolean; /** Put up by a fresh scheduled run (WorkflowJob.fresh): its session; an answer goes on there (Task.freshCards) */ freshSession?: string; /** The sign-ins Dreamshift itself started after the move from the person's computer (movedsignin.ts): the card's text field takes Claude's code, GitHub finishes by itself */ signIn?: MovedSignIn }
+  | { kind: 'ask'; question: string; context?: string; options: Option[]; /** the person may tick several options and send them together (else one choice) */ multi?: boolean; /** more questions on the same card, one page each (web/multiask.ts) */ more?: { question: string; options: Option[]; multi?: boolean }[]; /** a small next-step box: one action and Not now (ask_user `offer`) */ offer?: boolean; /** the card asks for a written answer: a text field first, options below as suggestions */ input?: { placeholder?: string }; /** a small form in the card: values only the person has (ask_user `fields`) */ fields?: CardField[]; links: Link[]; commands: Command[]; media?: string[]; /** questions on the card and their answers (cardqa.ts) */ qa?: CardQuestion[]; answered?: boolean; /** the orchestrator answered it, not the person (they never saw it): the card says "Answered by Dreamshift" */ byOrchestrator?: boolean; /** server mode: a sign-in page for the live view */ browser?: string; /** a passkey OK on a page of another site, opened in-app (approval.ts) */ approval?: Approval; /** Dreamshift checks by itself whether the step worked and then answers the card (cardwatch.ts) */ watch?: CardWatch; proposal?: Proposal; /** A proposal's option the person picked (its index): the folded card shows its label (web/dock.ts foldLine) */ chosen?: number; /** A tickbox under the options (a blocked-site card's Report to Dreamshift, siteblock.ts): the person's own click sets it (`card-tick`) */ tick?: { label: string; on: boolean; hint?: string }; /** An agent's issue text for GitHub (bugreport.ts offerDraft): Dreamshift answers its Send (the person's approval) */ report?: string; /** ask_user: the orchestrator still decides whether it answers in the person's place; not shown as waiting yet */ deciding?: boolean; /** The agent closed it because it no longer applies (close_question, a done report): why */ closed?: string; /** Mac commands approved but not done: index → queued (waits for the Mac) or running */ mac?: Record<number, { state: 'queued' | 'running'; by: string }>; /** run_on_mac's "Waits for your computer" card: its one job's result answers it, whatever the exit code */ macJob?: boolean; /** A fork's copy of a card that asks to run on the computer (copyEvents): it runs only on a click of its own */ copied?: boolean; /** Put up by a fresh scheduled run (WorkflowJob.fresh): its session; an answer goes on there (Task.freshCards) */ freshSession?: string; /** The sign-ins Dreamshift itself started after the move from the person's computer (movedsignin.ts): the card's text field takes Claude's code, GitHub finishes by itself */ signIn?: MovedSignIn }
   | { kind: 'done'; summary: string; links: Link[]; media?: string[]; /** questions on the next steps and their answers (cardqa.ts) */ qa?: CardQuestion[]; nextSteps?: NextStep[]; /** The next steps are alternatives (report_done `one_of`): no tick boxes, one is started. */ oneOf?: true; todos?: Todo[]; chosen?: number; /** Remind steps (indices) already set from this card: they are not offered again and a second click makes no second reminder. */ reminded?: number[]; /** Several next steps picked at once (chosen is the first of them). */ chosenMany?: number[]; newTaskIds?: string[]; newTaskId?: string; /** The person sent the Bot back to Bots without picking a step: the card is no longer open (why) */ closed?: string; /** report_done: the orchestrator still decides whether the work is done; not shown as open yet */ deciding?: boolean; /** The orchestrator said the work is not done (closed "Not done yet."): its to-dos never become issues */ turnedBack?: true }
   | ({ kind: 'orchestrator'; action: 'continue' | 'answer' | 'escalate'; text: string; reason?: string } & StepNoteFields)
   /** `askId`/`index`: the question card and the command on it that this run belongs to. */
@@ -715,7 +715,7 @@ export const isTaskId = (id: unknown): id is string => typeof id === 'string' &&
 
 type TaskOrigin = Pick<Task, 'owner' | 'createdBy' | 'account' | 'accountPin' | 'parentTaskId'>;
 
-export function createTask(input: { id?: string; prompt: string; cwd: string; model: string; provider?: string; place?: string; title?: string; incognito?: boolean; channel?: 'whatsapp' | 'inbox'; route?: Route; systemFix?: boolean; quiet?: boolean; sideOf?: string; traits?: Traits } & TaskOrigin): Task {
+export function createTask(input: { id?: string; prompt: string; cwd: string; model: string; provider?: string; place?: string; title?: string; incognito?: boolean; channel?: 'whatsapp' | 'inbox'; route?: Route; systemFix?: boolean; quiet?: boolean; sideOf?: string; traits?: Traits; contextWindow?: number } & TaskOrigin): Task {
   const now = Date.now();
   const task: Task = {
     // The app may pick the id itself (it shows the task before the service has it); never one that is taken.
@@ -745,6 +745,7 @@ export function createTask(input: { id?: string; prompt: string; cwd: string; mo
   if (input.quiet) task.quiet = true;
   if (input.sideOf) task.sideOf = input.sideOf;
   if (input.traits && Object.keys(input.traits).length) task.traits = input.traits;
+  if (input.contextWindow) task.contextWindow = input.contextWindow;
   // Multiplayer fields only when given: a single-user task stays exactly as before.
   for (const key of ['owner', 'createdBy', 'account', 'accountPin', 'parentTaskId'] as const) {
     if (input[key] !== undefined) Object.assign(task, { [key]: input[key] });
@@ -810,6 +811,8 @@ export type Undo = {
    *  says so: Undo (`restore`, the phones' `unremind`) deletes that chat while the row is still the last one here and
    *  the chat still waits. Gone once used or with the next split. */
   split?: { task: string; row: string };
+  /** The cards Archive of a scheduled chat or Back to Bots closed: Undo and Restore open them again. Gone once it leaves Archive. */
+  cards?: string[];
 };
 
 /** The task's Undo record with `part` changed (an undefined key removes that part); undefined once nothing is left. */
@@ -880,6 +883,8 @@ export function updateTask(id: string, patch: Partial<Task>): Task | undefined {
     if (!wasArchived) task.archivedAt = now;
   } else delete task.archivedAt;
   if (wasArchived && (task.status !== 'archived' || 'remindAt' in patch || wasOwner !== task.owner)) task.undo = undoWith(task, { sideReminder: undefined, stopped: undefined });
+  // Not with a second Archive (a double tap): it closes no card and still has to leave the list for Undo.
+  if (wasArchived && task.status !== 'archived') task.undo = undoWith(task, { cards: undefined });
   if (!task.undo) delete task.undo;
   // Archiving a task with a schedule (or sending a standing Bot Back to Bots) puts its open cards away: the person
   // decided, and an archived workflow or idle Bot with an open card would stay under Needs input (viewOf in push.ts,
@@ -900,10 +905,14 @@ export function updateTask(id: string, patch: Partial<Task>): Task | undefined {
   }
   if (closing) {
     const why = backToBotsClose ? 'Back to Bots' : 'Archived';
+    const cards: string[] = [];
     for (const e of storedEvents(id)) {
       if (e.kind === 'ask' && !e.answered && !e.closed && !isTakeover(e)) patchEvent(id, e.id, { answered: true, closed: why, mac: {} });
-      if (e.kind === 'stack' && !e.closed && stackWaits(e)) patchEvent(id, e.id, { closed: why });
+      else if (e.kind === 'stack' && !e.closed && stackWaits(e)) patchEvent(id, e.id, { closed: why });
+      else continue;
+      cards.push(e.id);
     }
+    updateTask(id, { undo: undoWith(task, { cards: cards.length ? cards : undefined }) });
   }
   return task;
 }
@@ -930,7 +939,14 @@ export const comeBack = (t: Pick<Task, 'undo'>) => ({ status: 'input' as const, 
 /** Undo or Restore that takes an archived main chat out of Archive: its side chats come back with the reminders they
  *  had (updateTask alone brings them back without). Call before the updateTask that leaves Archive. */
 export function leaveArchiveByUndo(t: Task) {
+  if (t.status === 'archived') reopenCards(t);
   if (t.status === 'archived' && t.archivedAt && !t.sideOf) bringBackSideChats(t.id, t.archivedAt, true);
+}
+
+/** Undo of Archive or Back to Bots, and Restore: the cards it closed are open again. */
+export function reopenCards(t: Task) {
+  for (const id of t.undo?.cards ?? []) patchEvent(t.id, id, { answered: undefined, closed: undefined });
+  updateTask(t.id, { undo: undoWith(t, { cards: undefined }) });
 }
 
 /** Startup migrations (migrate.ts): `fn` changes a task in place and returns true when it did. No updatedAt, no
@@ -1034,9 +1050,11 @@ export function copyEvents(fromTask: string, toTask: string, beforeId: string) {
   let lines = '';
   for (const ev of end < 0 ? list : list.slice(0, end)) {
     // A card's approved command that waits for the computer (`mac`, macchannel.ts runQueued) runs once, in the chat it was
-    // approved in: the copy's card is open again, not approved.
+    // approved in: the copy's card is open again, not approved. `copied` keeps Always run (setMacAuto), which approves the
+    // waiting cards of every chat, off the copy of a card that asks.
     const { uuid: _u, parentUuid: _p, sessionId: _s, queued: _q, sendingNow: _n, mac: _m, ...rest } = ev as ChatEvent & SessionRef & { mac?: unknown };
-    const copy = { ...rest, id: randomUUID().slice(0, 12) } as ChatEvent;
+    const asks = ev.kind === 'ask' && ev.proposal?.kind === 'mac';
+    const copy = { ...rest, ...(asks && { copied: true }), id: randomUUID().slice(0, 12) } as ChatEvent;
     target.push(copy);
     noteEvent(toTask, copy);
     lines += `${JSON.stringify(copy)}\n`;

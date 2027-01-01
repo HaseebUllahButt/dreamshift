@@ -124,6 +124,7 @@ import { Codex, type ThreadEvent, type ThreadOptions } from '@openai/codex-sdk';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { SessionState, canSteer, claudeSessionEvents, steerDecision } from './sessionstate.ts';
 import { stopNote } from './stopnote.ts';
+import { streamTexts } from './streamtext.ts';
 import { Acp, Updates, acpExited, GOOGLE_VERIFICATION, agyLoginArgs, agyBin, agyStartFailure, agySupportsSteer, isAcpSteerBusy, isAcpSteerDeclined, allowPermission, guardedPermission, googleModels, bridgeServer, BRIDGE, readOnlyPermission, parseAgyWarning, type AcpChild, type AcpPromptResult } from './antigravity.ts';
 import { agentAuthEnv, agentSpec, askingCalls, pinnedFileEnv, keyAuth, wrapperMode, antigravityModel, fullAccessCalls, lowReasoningCalls, modelCall, readOnlyCalls, resumeWay, sessionModels, traitCalls, withConfig, withInstructions, type AcpAgentSpec, type AcpCall, type AcpSession } from './acpagents.ts';
 import { acpSpawn, remember } from './acpprobe.ts';
@@ -1442,6 +1443,8 @@ type Run = {
   idleTimer?: NodeJS.Timeout;
   /** The session is idle while messages restored from before a restart are still unread (checkRestored). */
   lostTimer?: NodeJS.Timeout;
+  /** Follow-up MCP server status poll scheduled after session init. */
+  mcpTimer?: NodeJS.Timeout;
   /** Server mode: the Claude account this session runs on (its usage limits count for that account). */
   account?: string | null;
   /** Which token of that account it runs with (a hash, `tokenId`): a refusal of an older token renews nothing. */
@@ -1557,6 +1560,9 @@ type Run = {
    *  once Stop took it (firstUnread): the abort signal cannot say that, since Send now and a drain abort the turn too and
    *  the prompt must still reach the session then. */
   loopMessage?: { file?: string; text: string };
+  /** Dreamshift's own loop: messages it took into its session between tool calls that no model answer followed yet. A
+   *  Stop takes them back out of the session, so they wait as Queued like the messages of any other engine (takeLeft). */
+  loopTaken?: Pushed[];
   /** The silence watchdog ended this turn (turnwatch.ts): how long the engine had sent nothing. Its end is an error. */
   stalled?: number;
   /** When the engine last showed life for the silence watchdog: new or changed `assistant`/`tool` events, streamed
@@ -1931,12 +1937,7 @@ export async function send(taskId: string, text: string, mode: Mode, by: UserBy 
     // messages a stop keeps in a turn (#3324), it stays "Queued" and the next message or Resume hands it to the agent
     // first. A card it answers is answered now, as by a message a turn reads. A task still Working for it stops now.
     if (stoppedSince(taskId, ev.at)) {
-      if (forAgent.trim()) {
-        const words = agentWords(task, opts.context ? `${opts.context}\n${forAgent}` : forAgent, by, from, opts.explain, false).text;
-        const answers = opts.explain === undefined && (by === 'person' || !!askId);
-        const note = answers ? markAnswered(taskId, askId, from ? personName(from) : ownerName(task), by === 'person' ? text : null, ev.id) : '';
-        keepUnread(taskId, [{ text: task.incognito ? words : words + note, evIds: [ev.id] }]);
-      }
+      if (forAgent.trim()) keepStopped(task, [ev.id], text, opts.context ? `${opts.context}\n${forAgent}` : forAgent, by, askId, from, opts.explain);
       if (!running.has(taskId) && task.status === 'working' && !task.busy) {
         stoppedRow(taskId);
         updateTask(taskId, { status: 'input', pending: 'stopped' });
@@ -2030,12 +2031,23 @@ function agentWords(task: Task, agentText: string, by: UserBy, from: string | nu
   return { text: words + (explain ?? ''), command };
 }
 
+/** A message no session read when its task was stopped: it stays "Queued" (keepUnread). A card it answers is answered now. */
+function keepStopped(task: Task, ids: string[], text: string, agentText: string, by: UserBy, askId: string | undefined, from: string | null, explain: string | undefined) {
+  const words = agentWords(task, agentText, by, from, explain, false).text;
+  const answers = explain === undefined && (by === 'person' || !!askId);
+  const note = answers ? markAnswered(task.id, askId, from ? personName(from) : ownerName(task), by === 'person' ? text : null, ids[0]) : '';
+  keepUnread(task.id, [{ text: task.incognito ? words : words + note, evIds: ids }]);
+}
+
 /** The second half of `send`: the event is in the chat; hand `agentText` to the running session or start a turn.
  *  `opts.unlinked`: the text belongs to no chat row of its own (a voice message transcribed again). */
 async function deliver(task: Task, ev: ChatEvent, text: string, agentText: string, mode: Mode, by: UserBy, askId: string | undefined, from: string | null, opts: { explain?: string; unlinked?: boolean; before?: Pick<Task, 'status' | 'pending'> }) {
   const taskId = task.id;
   const incog = !!task.incognito;
   const ids = opts.unlinked ? [] : [ev.id];
+  // A Stop while this message waits for the ones before it, or while its files are copied, is a Stop after it was sent.
+  const stops = stopCount.get(taskId);
+  const stopped = () => stopCount.get(taskId) !== stops;
   // Messages reach the session in the order they were sent (#276): a message with files waits for their copy
   // (uploadsForSession, a process), so the next one waits until this one is in the session or has started its turn.
   const prior = delivering.get(taskId);
@@ -2047,6 +2059,7 @@ async function deliver(task: Task, ev: ChatEvent, text: string, agentText: strin
   const startTurn = (p: Promise<void>) => (release(), p);
   return asPerson(task.owner ?? null, async () => {
     if (prior) await prior;
+    if (stopped()) return keepStopped(task, ids, text, agentText, by, askId, from, opts.explain);
     // A slash command of the session (web/slash.ts) goes as typed: Claude Code runs it only when the message is the
     // command alone (no note of who wrote it, no "still open" lines after it). It answers no card. While a turn runs it
     // would run in the middle of that turn (a /compact compacts the wrong turn): then it goes as a plain message with a
@@ -2059,6 +2072,20 @@ async function deliver(task: Task, ev: ChatEvent, text: string, agentText: strin
     // A session the service stop already ended (park) reads nothing more: the message waits for the restart.
     const run0 = running.get(taskId);
     const run = run0?.parked ? undefined : run0;
+    // A card's answer stays out of a fresh scheduled run that did not put the card up: it waits in `late` and starts
+    // the next turn, in the session that asked.
+    const card = run?.fresh && askId ? openAsks(taskId).find((a) => a.id === askId) : undefined;
+    if (run && card && (!card.freshSession || card.freshSession !== runSessionId(taskId, run))) {
+      const note = markAnswered(taskId, askId, who, by === 'person' ? text : null, ev.id);
+      const owner = isMultiplayer() && task.owner ? getPerson(task.owner) : undefined;
+      const words = await uploadsForSession(task, placeOf(task), owner ?? null, forAgent, incog, [from]);
+      const full = incog ? words : words + note;
+      if (stopped()) return keepUnread(taskId, [{ text: full, evIds: ids }]);
+      if (running.get(taskId) !== run) return void (await startTurn(runTurn(getTask(taskId) ?? task, full, mode, by, askId, false, who, ids)));
+      run.inbox.late.push({ text: full, evIds: ids, askId });
+      for (const id of ids) patchEvent(taskId, id, { queued: true });
+      return;
+    }
     if (run) {
       run.compactOnly = false;
       if (opts.explain !== undefined) {
@@ -2089,6 +2116,8 @@ async function deliver(task: Task, ev: ChatEvent, text: string, agentText: strin
       // Multiplayer: files attached to a reply are copied to the owner, as at the start of a turn.
       const owner = isMultiplayer() && task.owner ? getPerson(task.owner) : undefined;
       const text2 = await uploadsForSession(task, placeOf(task), owner ?? null, forAgent, incog, [from]);
+      // Its card is answered above already.
+      if (stopped()) return keepUnread(taskId, [{ text: incog ? text2 : text2 + note, evIds: ids }]);
       // The turn ended while the files were copied: the message goes to the turn running now, or starts the next one.
       // Engines without live messages (Codex, Antigravity, ACP agents) close the inbox when their turn starts: there a
       // closed inbox is a working turn, and the message waits in it for the next turn (`late`). A second turn next to
@@ -2359,7 +2388,7 @@ async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?
   const fromPerson = by === 'person' && !redelivered;
   // Automatic (modelroute.ts): the start pick (subscription and model) before the first turn; a person's message that
   // asks for the strong model moves a task on the fast one up (routeWish, beside the turn: it never waits for it).
-  if (task.route && subscriptionOf(getProvider(task.provider), task.owner ?? null)) {
+  if (task.route && (task.route.pick === 'pending' || subscriptionOf(getProvider(task.provider), task.owner ?? null))) {
     if (task.route.pick === 'pending') await routeStart(task.id, text);
     else void routeWish(task.id, text, evIds, { person: fromPerson, explain, command: !!run.commandOnly }).catch(() => {});
     const routed = getTask(task.id);
@@ -2369,7 +2398,7 @@ async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?
   // own session may be long and cold). Read before markAnswered closes the card. Several fresh runs can each have
   // left their own open card (#1812), so freshCards is a list: pick the one this answer's card belongs to.
   const cards = getTask(task.id)?.freshCards ?? null;
-  const target = cards?.length && (by === 'person' || askId) ? (askId ? openAsks(task.id).find((a) => a.id === askId) : openAsks(task.id).at(-1)) : undefined;
+  const target = cards?.length && (by === 'person' || askId) ? (askId ? getEvents(task.id).find((e): e is AskEv => e.kind === 'ask' && e.id === askId) : openAsks(task.id).at(-1)) : undefined;
   const matchedCard = freshCardFor(cards, target?.freshSession);
   const resumeCard = !!matchedCard;
   // An answer: from the person, or the last command of a card (a system message with the card's id).
@@ -2614,10 +2643,11 @@ async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?
   });
 }
 
-/** The error a turn ends with: a missing engine in plain words, else the error with the run-as wrapper's refusal. */
-export function turnErrorText(error: string, refusal: string | null, stderrTail?: string | null): string {
+/** The error a turn ends with: a missing engine in plain words, else the error with the run-as wrapper's refusal.
+ *  `outage`: the provider failed for a moment (dropModelNotice). */
+export function turnErrorText(error: string, refusal: string | null, stderrTail?: string | null, outage = false): string {
   const missing = ENGINE_MISSING.find(([re]) => re.test(error.trim()));
-  return missing ? missing[1] : dropModelNotice(withStderrTail(withRefusal(error, refusal), stderrTail));
+  return missing ? missing[1] : dropModelNotice(withStderrTail(withRefusal(error, refusal), stderrTail), outage);
 }
 
 function setLiveMessages(taskId: string, run: Run, value: boolean) {
@@ -2907,7 +2937,7 @@ async function driveTurn(task: Task, run: Run, provider: Provider, go: () => Pro
       // Codex emits the turn failure on stdout before exiting nonzero. Its exit message only contains stderr.
       const codexExit = run.engineKind === 'codex' && /^Codex Exec exited with code \d+:/.test(error);
       if (!(codexExit && (run.outcome.error || run.outcome.limit))) {
-        run.outcome.error = turnErrorText(error, run.refusal ?? null, run.stderrTail?.text());
+        run.outcome.error = turnErrorText(error, run.refusal ?? null, run.stderrTail?.text(), run.outcome.failure?.kind === 'transient');
         // The wrapper refused to start the agent: this machine's setup. What the engine said before stays (a
         // structured failure of the turn); else Dreamshift's own code may have thrown.
         if (run.refusal) run.outcome.failure = { kind: 'setup', text: run.outcome.error, source: 'structured' };
@@ -2937,6 +2967,7 @@ async function driveTurn(task: Task, run: Run, provider: Provider, go: () => Pro
     run.stopCount = stopCount.get(task.id) ?? 0;
     clearTimeout(run.idleTimer);
     clearTimeout(run.lostTimer);
+    clearTimeout(run.mcpTimer);
     run.inbox.close();
     if (!run.parked) endSubagents(task.id, run.toolEvents);
   }
@@ -3031,6 +3062,13 @@ function firstUnread(run: Run, started: boolean): Pushed[] {
   return first;
 }
 
+/** The own loop's messages taken between tool calls that no answer followed: out of its session, newest first. */
+function takenUnread(run: Run): Pushed[] {
+  const taken = run.loopTaken?.splice(0) ?? [];
+  if (run.loopMessage?.file) for (const p of [...taken].reverse()) takeBackMessage(run.loopMessage.file, p.text);
+  return taken;
+}
+
 /** Takes every message a stopped turn's engine did not read, to wait for the next turn. Once the engine started,
  *  Claude Code's (and the other engines') own first message is the turn's, not a queued one: it is not sent again,
  *  only the messages it carried (`Run.waited`). Before the engine has it (`!run.got`, engineGot), no session has it, so it
@@ -3046,7 +3084,12 @@ function takeLeft(run: Run): Pushed[] {
       : unreadFirst
         ? (run.waited ?? [])
         : [];
-  const left = [...first, ...run.inbox.left(run.firstUuid ?? undefined)];
+  const left = [...first, ...takenUnread(run), ...run.inbox.left(run.firstUuid ?? undefined)];
+  // Claude Code reads what it still holds while it shuts down, and saves it in the session: it gives these up first.
+  if (run.q) {
+    const q = run.q as unknown as { cancelAsyncMessage(uuid: string): Promise<boolean> };
+    for (const uuid of [...run.inbox.unread.keys()]) if (uuid !== run.firstUuid && !run.inbox.unpush(uuid)) void cancelOwn(run, q, uuid);
+  }
   if (!run.got) run.first = undefined; // a second Stop or drain must not take it again
   run.waited = undefined; // a second Stop must not take them again
   run.inbox.unread.clear();
@@ -3476,9 +3519,11 @@ async function readSession(task: Task, run: Run, provider: Provider, q: ReturnTy
         q.supportedCommands().then((c) => updateTask(task.id, { commands: shownCommands(c, terminal) })).catch(() => {});
       }
       // Servers connect in the background: read their state again once they had time.
-      setTimeout(() => {
+      clearTimeout(run.mcpTimer);
+      run.mcpTimer = setTimeout(() => {
         if (running.get(task.id) === run) q.mcpServerStatus().then(note).catch(() => {});
       }, 20_000);
+      run.mcpTimer.unref?.();
     }
     // Usage limits and cost are about the Claude account only (another place uses this Mac's account too).
     if (provider.kind !== 'claude' && (m.type === 'rate_limit_event' || m.type === 'result')) {
@@ -4641,6 +4686,7 @@ async function runLoopTurn(task: Task, run: Run, provider: Provider, message: st
         if (!canSteer(run.session.now)) return [];
         const next = run.inbox.takeUnsent();
         for (const p of next) markTaken(task.id, p);
+        (run.loopTaken ??= []).push(...next);
         return next.map((p) => p.text);
       },
       contextWindow: window,
@@ -4672,6 +4718,7 @@ async function runLoopTurn(task: Task, run: Run, provider: Provider, message: st
       },
       onAnswer: () => {
         run.outcome.read = true; // it read the message
+        run.loopTaken = undefined; // and the ones it took between tool calls
       },
       onUsage: (u) => {
         loopUsage(task, run.fresh || runJobs.has(task.id) ? 'workflow' : 'task', provider)(u);
@@ -4762,9 +4809,19 @@ function codexLive(taskId: string): CodexLive {
   return { taskId, streamed: { events: 0, pieces: 0, chars: 0 }, thoughts: new Map() };
 }
 
+/** The turn ended: the text its agent was still writing (`delta`) leaves the apps' live bubble. When the person ended it
+ *  (Stop, Archive, Send now) it stays in the chat as the agent's message, since they read it there; an engine that hands
+ *  over the cut text itself (Claude Code on Send now, the ACP agents) has emptied the bubble before. After an error or
+ *  the watchdog it goes: the next try writes it again. */
+function endLiveText(taskId: string, run?: Pick<Run, 'abort' | 'stalled' | 'outcome'>) {
+  const text = run?.abort.signal.aborted && run.stalled === undefined ? (streamTexts().get(taskId) ?? '') : '';
+  broadcast({ type: 'delta-clear', taskId });
+  if (run && text.trim() && !repeatsAfterCard(text, { ...run.outcome, earlier: run.outcome.texts })) addEvent(taskId, { kind: 'assistant', text });
+}
+
 /** The turn ended (or stopped, or let go): no thought runs any more. One that never completed goes without a trace, as a
  *  thought without text does; the text the apps were sent goes too, and the turn logs what it streamed. */
-function endCodexLive(live: CodexLive, run?: Pick<Run, 'detaching' | 'parked' | 'reattached'>) {
+function endCodexLive(live: CodexLive, run?: Pick<Run, 'detaching' | 'parked' | 'reattached' | 'abort' | 'stalled' | 'outcome'>) {
   for (const [id, t] of live.thoughts) {
     clearTimeout(t.timer);
     // Also when the service lets go of the turn: the next one does not know this step, and adds the thought anew.
@@ -4772,7 +4829,7 @@ function endCodexLive(live: CodexLive, run?: Pick<Run, 'detaching' | 'parked' | 
     live.thoughts.delete(id);
   }
   if (run?.detaching || run?.parked) return;
-  broadcast({ type: 'delta-clear', taskId: live.taskId });
+  endLiveText(live.taskId, run);
   console.log(streamedLine(live.taskId, { streamed: live.streamed, reattached: run?.reattached }));
 }
 
@@ -6261,6 +6318,30 @@ async function compactionSummary(task: Task): Promise<string | null> {
   return null;
 }
 
+/** A fresh run that ended (quiet, with a card, done, an error): the task's next turn is its own session again. */
+function endFreshRun(taskId: string, run: Run) {
+  const fr = getTask(taskId)?.freshRun;
+  if (!run.fresh || run.keepFresh || running.has(taskId) || !fr) return;
+  // Its card still waits: the answer goes on in this session. Added onto freshCards, not overwriting it (#1812):
+  // another fresh run's card from earlier may still be open and waiting for its own answer.
+  const card = fr.sessionId && openAsks(taskId).some((a) => a.freshSession === fr.sessionId);
+  const prior = (getTask(taskId)?.freshCards ?? []).filter((c) => c.sessionId !== fr.sessionId);
+  updateTask(taskId, { freshRun: null, freshCards: card ? [...prior, fr] : prior.length ? prior : null });
+}
+
+/** A scheduled run ended: its last run, its failure count, and a quiet end leaves no line in the chat.
+ *  True when this failure paused the job. */
+function endJobRun(taskId: string, jobId: string | undefined, outcome: Run['outcome']): boolean {
+  const { lastText } = outcome;
+  if (jobId && isQuietEnd(lastText, getSettings(getTask(taskId)?.owner ?? null).quietFyi)) bumpTally(taskId, jobId, 'quiet');
+  if (jobId) noteLast(taskId, jobId, lastText || outcome.done?.summary || '');
+  const paused = jobId ? countFailure(taskId, jobId, lastText) : false;
+  // A quiet end ("Quiet: nothing new") is for no one: it leaves no line in the chat.
+  const quietId = quietLineToHide(getEvents(taskId), lastText);
+  if (quietId) patchEvent(taskId, quietId, { hidden: 'cancelled' });
+  return paused;
+}
+
 async function afterTurn(taskId: string, run: Run) {
   // A compaction's summary (the sizes come with the boundary, the summary from the session file): into its chat row.
   if (run.compact && run.compact.summary === undefined) {
@@ -6285,15 +6366,8 @@ async function afterTurn(taskId: string, run: Run) {
     const clean = !run.outcome.error && !run.outcome.limit && !run.outcome.aborted;
     if (isManagerTask(chat) && (clean || !autoOf(chat.owner ?? null).on)) managerTurnEnded(chat.owner ?? null);
   }
-  // A fresh run that ended (quiet, with a card, done, an error): the task's next turn is its own session again.
-  const fr = getTask(taskId)?.freshRun;
-  if (run.fresh && !run.keepFresh && !running.has(taskId) && fr) {
-    // Its card still waits: the answer goes on in this session. Added onto freshCards, not overwriting it (#1812):
-    // another fresh run's card from earlier may still be open and waiting for its own answer.
-    const card = fr.sessionId && openAsks(taskId).some((a) => a.freshSession === fr.sessionId);
-    const prior = (getTask(taskId)?.freshCards ?? []).filter((c) => c.sessionId !== fr.sessionId);
-    updateTask(taskId, { freshRun: null, freshCards: card ? [...prior, fr] : prior.length ? prior : null });
-  }  // Taken over with its Bot while it worked (handover.ts): it moves to the new owner now.
+  endFreshRun(taskId, run);
+  // Taken over with its Bot while it worked (handover.ts): it moves to the new owner now.
   afterTurnHandover(taskId);
 }
 
@@ -6335,10 +6409,11 @@ async function settleTurn(taskId: string, run: Run) {
     if (scheduled && jobId && !run.fresh) updateTask(taskId, { runOn: runOnOf(jobId, run.prior) });
   };
   updateTask(taskId, { busy: false, queue: [], liveMessages: can(engineOf(getProvider(task.provider)), 'liveMessages'), ...(task.questionTurn ? { questionTurn: null } : {}) });
-  broadcast({ type: 'delta-clear', taskId });
+  endLiveText(taskId, run);
   // A turn on the account worked: a problem noted on it before is over (multiplayer).
   if (!outcome.error && !outcome.limit && !outcome.aborted && isServer() && getProvider(task.provider).kind === 'claude') accountWorked(run.account ?? null);
-  if (task.status === 'archived' || turnSuperseded(taskId, run)) return;
+  // A scheduled run of a chat archived with a card still open kept its status (waitsWhileRun): it ends like any run.
+  if ((task.status === 'archived' && run.prior?.status !== 'archived') || turnSuperseded(taskId, run)) return;
   // The person closes the computer (closeComputer): it moves the task and lets it go on, on the server; messages
   // that came meanwhile are in the chat it hands over.
   if (closingTasks.has(taskId)) {
@@ -6392,7 +6467,7 @@ async function settleTurn(taskId: string, run: Run) {
   // scheduled run's prompt); else the next turn writes its own.
   // At a limit the queued follow-ups never ran either; the turn's own message stays in the session then. A fresh
   // scheduled run's own message is not the task's: its own retry sends it again (below), never the task.
-  if ((outcome.error || outcome.limit) && !outcome.aborted) keepUnread(taskId, [...(outcome.error ? firstUnread(run, !unreadTurn(outcome) && !relayStartGone) : []), ...run.inbox.left(run.firstUuid ?? undefined)]);
+  if ((outcome.error || outcome.limit) && !outcome.aborted) keepUnread(taskId, [...(outcome.error ? [...firstUnread(run, !unreadTurn(outcome) && !relayStartGone), ...takenUnread(run)] : []), ...run.inbox.left(run.firstUuid ?? undefined)]);
   // What waits is in Task.unread now: what is left of Task.unsent (a note the next turn writes again) goes.
   if ((outcome.error || outcome.limit) && !outcome.aborted && getTask(taskId)?.unsent) updateTask(taskId, { unsent: null });
   // A rewind point the CLI could not go on from (not in the session any more): the next turn goes on from the end.
@@ -6400,9 +6475,16 @@ async function settleTurn(taskId: string, run: Run) {
     updateTask(taskId, { resumeAt: null });
     addEvent(taskId, { kind: 'status', text: 'Claude Code could not go on from the rewind point; the next turn goes on from the end of the session.' });
   }
-  const startPending = () => runTurn(task, pending.map((p) => p.text).join('\n\n'), run.mode, 'person', undefined, true, undefined, pending.flatMap((p) => p.evIds), false, pending);
+  const startPending = () => {
+    // Keep the run's own card in freshCards before runTurn clears freshRun.
+    endFreshRun(taskId, run);
+    return runTurn(getTask(taskId) ?? task, pending.map((p) => p.text).join('\n\n'), run.mode, 'person', pending.find((p) => p.askId)?.askId, true, undefined, pending.flatMap((p) => p.evIds), false, pending);
+  };
   if (pending.length && !outcome.aborted && !outcome.error && !outcome.limit) {
     if (queuedLater.length) queuedAfter.set(taskId, queuedLater);
+    // The run is over before that turn starts: it counts for its job. "Send now" cut it off in the middle, so there is
+    // no end to count.
+    if (scheduled && !sentNow) endJobRun(taskId, jobId, outcome);
     await startPending();
     return;
   }
@@ -6712,7 +6794,16 @@ async function settleTurn(taskId: string, run: Run) {
     const to = await pickSubscription({ ...task, providerRetryAt }, from.id);
     const model = to && await modelOn(to, task);
     const cur = getTask(taskId);
-    if (!cur || cur.status === 'archived' || cur.provider !== previousProvider || turnSuperseded(taskId, run)) return;
+    if (!cur || cur.status === 'archived' || turnSuperseded(taskId, run)) return;
+    const text = `${from.name} could not finish the turn. Continue where you stopped and check which actions already completed.`;
+    // Its provider changed during the search (the person's pick, moveUp): it goes on there.
+    if (cur.provider !== previousProvider) {
+      setTries(taskId, 'crash', null);
+      updateTask(taskId, { providerRetryAt });
+      goOn();
+      await send(taskId, text, 'continue', 'system', undefined, { resume: true });
+      return;
+    }
     if (to && model !== null) {
       setTries(taskId, 'crash', null);
       const back = backOf({ ...task, providerRetryAt }, from, to, retryAt);
@@ -6720,7 +6811,6 @@ async function settleTurn(taskId: string, run: Run) {
       // Back once its cooldown is over (moveUp checks it has room); the 30 s tick still runs as before.
       if (back && passes) wakeAt(taskId, { reason: 'return', at: retryAt });
       activity(taskId, 'provider', `Moved from ${from.name} to ${to.name} after a failed turn`);
-      const text = `${from.name} could not finish the turn. Continue where you stopped and check which actions already completed.`;
       addEvent(taskId, { kind: 'user', text, by: 'system', mode: 'continue', resume: true });
       goOn();
       await runTurn(getTask(taskId)!, text, 'continue', 'system');
@@ -6855,12 +6945,7 @@ async function settleTurn(taskId: string, run: Run) {
   if (nowJobs && (scheduled || !task.workflow?.jobs.length)) {
     // The person's quietFyi setting: the run decided itself that its report needs no one (a last line "Quiet: …").
     const fyi = getSettings(task.owner ?? null).quietFyi;
-    if (scheduled && jobId && isQuietEnd(outcome.lastText, fyi)) bumpTally(taskId, jobId, 'quiet');
-    if (scheduled && jobId) noteLast(taskId, jobId, outcome.lastText);
-    const paused = scheduled && jobId ? countFailure(taskId, jobId, outcome.lastText) : false;
-    // A quiet end ("Quiet: nothing new") is for no one: it leaves no line in the chat.
-    const quietId = scheduled ? quietLineToHide(getEvents(taskId), outcome.lastText) : null;
-    if (quietId) patchEvent(taskId, quietId, { hidden: 'cancelled' });
+    const paused = scheduled ? endJobRun(taskId, jobId, outcome) : false;
     updateTask(taskId, { status: 'input', pending: paused ? 'ask' : workflowEnd(outcome.lastText, openAsks(taskId).length, run.prior, fyi) });
     return;
   }
@@ -7953,10 +8038,14 @@ function interruptForSendNow(taskId: string, run: Run, q: { interrupt(): Promise
 
 /** Hands the messages of a Send now to a session that is between turns: the CLI reads them at once, the held ones stay
  *  queued behind them. The Send now is over then (no interrupt, no watchdog). */
-export function deliverSentNow(run: Pick<Run, 'inbox' | 'sendNow' | 'onStep'>) {
+export function deliverSentNow(run: Pick<Run, 'inbox' | 'sendNow' | 'onStep' | 'fresh'>) {
   run.sendNow = false;
   run.onStep = undefined;
-  for (const p of run.inbox.late.splice(0)) run.inbox.push(p.text, p.evIds, false);
+  // A card's answer that waits for a fresh run stays in `late`.
+  for (const p of run.inbox.late.splice(0)) {
+    if (run.fresh && p.askId) run.inbox.late.push(p);
+    else run.inbox.push(p.text, p.evIds, false);
+  }
   for (const p of run.inbox.held.splice(0)) run.inbox.push(p.text, p.evIds);
 }
 
@@ -8028,6 +8117,8 @@ async function sendNowOne(taskId: string, eventId: string) {
   if (!ev || ev.kind !== 'user' || !ev.queued) return;
   if ((ev as SessionRef).sendingNow) return; // pressed twice (or on two devices): it is on its way already
   const run = running.get(taskId);
+  // A card's answer that waits for a fresh run stays out of it, also by hand.
+  if (run?.fresh && run.inbox.late.some((p) => p.askId && p.evIds.includes(eventId))) return;
   // Held after a failed turn (Task.unread): a new turn reads every held message at once, in order; a turn that does
   // not read them (a slash command) gets them queued.
   const held = getTask(taskId)?.unread ?? [];
@@ -8280,6 +8371,7 @@ function stopInDrain(taskId: string, after: Pushed[] = []) {
   updateTask(taskId, { busy: false, relay: null, queue: [], judgingStop: null });
   keepUnread(taskId, unread);
   endSubagents(taskId);
+  if (run) endLiveText(taskId, run);
   if (t.status === 'archived') return;
   stoppedRow(taskId, ended);
   updateTask(taskId, { status: 'input', pending: 'stopped', macWait: null });
@@ -9171,7 +9263,10 @@ export function tick() {
     const lastRun = job.lastRunAt ?? undefined;
     const limitReached = free && !!t.bot?.aiLimit && botAiLimitReached(t, now);
     const waits = (j: (typeof jobs)[number]) => (free ? j.id !== job.id : checkingGate || runJobs.has(t.id) || gateSaidYes(j)) && now - Math.max(j.nextRunAt, wokeAt) < 2 * 3_600_000;
-    const next = jobs.map((j) => (j.nextRunAt <= now && !j.paused && !waits(j) ? { ...j, nextRunAt: nextTime(t, j, now), lastRunAt: free && !limitReached && !j.gate ? now : j.lastRunAt } : j));
+    // A job whose gate is asked now keeps its time until the gate has answered (`gated`): a restart before that finds it
+    // still due and asks again.
+    const asks = free && !limitReached && !!job.gate;
+    const next = jobs.map((j) => (j.nextRunAt <= now && !j.paused && !waits(j) && !(asks && j.id === job.id) ? { ...j, nextRunAt: nextTime(t, j, now), lastRunAt: free && !limitReached && !j.gate ? now : j.lastRunAt } : j));
     updateTask(t.id, { workflow: { jobs: next } });
     if (!free) continue;
     if (limitReached) {
@@ -9181,7 +9276,7 @@ export function tick() {
     if (gateSaidYes(job)) {
       const yes = waitingYes(t.id, job);
       if (yes) {
-        updateTask(t.id, { workflow: { jobs: next.map((j) => (j.id === job.id ? { ...j, lastRunAt: now } : j)) } });
+        updateTask(t.id, { workflow: { jobs: next.map((j) => (j.id === job.id ? { ...j, nextRunAt: nextTime(t, j, now), lastRunAt: now } : j)) } });
         yes.launch(t.id, job, yes.note);
         continue;
       }
@@ -9201,14 +9296,15 @@ export function tick() {
 
 /**
  * "Run now" for one scheduled job (a Bot's routine on the iPhone or the web): starts its run at once, without the gate
- * (the person asked for it), when the task is free. The job's own schedule stays as it is. Returns an error text.
+ * (the person asked for it), also after an error, a Stop or in Later. It refuses while a turn runs or waits (a gate,
+ * placement, the computer, a usage limit). The job's own schedule stays as it is. Returns an error text.
  */
 export function runJobNow(taskId: string, jobId: string): string | null {
   const t = getTask(taskId);
   const job = t?.workflow?.jobs.find((j) => j.id === jobId);
   if (!t || !job) return 'No such scheduled run.';
   if (job.paused && metrics(t.bot).some(g => g.id === jobId)) return 'Resume goal checks before running one.';
-  if (!freeForRun(t) || gating.has(t.id)) return 'It is busy now. Try again when this run has ended.';
+  if (turnHolds(t) || gating.has(t.id) || t.pending === 'limit') return 'It is busy now. Try again when this run has ended.';
   const cur = t.workflow!.jobs;
   // A run its gate already said yes to goes along: its output is not lost, and the run does not start twice.
   const yes = waitingYes(t.id, job);
@@ -9242,7 +9338,9 @@ function quietNight(t: Task, job: WorkflowJob, lastRun: number | undefined, now:
  *  is being placed or waits for room (placeWait) or for their computer (macWait), or a scheduled run or repair that
  *  is just starting (runJobs), is not busy yet, but it holds the task: another scheduled run started then would take
  *  its place or share its turn. */
-const heldNow = (t: Task) => running.has(t.id) || t.busy || !!t.remindAt || isPlacing(t.id) || runJobs.has(t.id) || !!t.macWait;
+const heldNow = (t: Task) => turnHolds(t) || !!t.remindAt;
+/** heldNow without the reminder: Run now starts in Later too, the person asked for it. */
+const turnHolds = (t: Task) => running.has(t.id) || t.busy || isPlacing(t.id) || runJobs.has(t.id) || !!t.macWait;
 const freeForRun = (t: Task) => !heldNow(t) && (t.pending === null || t.pending === 'reply' || t.pending === 'done' || t.pending === 'ask');
 
 /** A due run whose gate said yes while the chat got busy (`gated`): the job stays due at its time with its check marked
@@ -9275,21 +9373,28 @@ function dropEndedWaits() {
 }
 
 export async function gated(t: Task, job: WorkflowJob, check = runGate, launch = startRun) {
+  const asked = Date.now();
+  // Every way out moves the job on to its next time (tick left it due), in one write with what the gate answered. A new
+  // time set while the gate ran stays.
+  const patchJob = (p: Partial<WorkflowJob> = {}) => {
+    const cur = getTask(t.id)?.workflow;
+    if (cur) updateTask(t.id, { workflow: { jobs: cur.jobs.map((j) => (j.id === job.id ? { ...j, ...(j.nextRunAt === job.nextRunAt && { nextRunAt: nextTime(t, j, asked) }), ...p } : j)) } });
+  };
   const owner = isMultiplayer() && t.owner ? (getPerson(t.owner) ?? null) : null;
   // A chat on another place has its gate run there, in its folder there: the agent wrote and tried it there (#4657).
   check = gateAway(t) ?? check;
-  if (isMultiplayer() && !owner) return;
+  if (isMultiplayer() && !owner) return patchJob();
   const result = await check(job.gate!, t.cwd, owner, t.id, undefined, job.id);
   const now = getTask(t.id);
   const current = now?.workflow?.jobs.find((j) => j.id === job.id);
   // A pause, deletion or a new gate can land while the old gate is still running: its answer no longer counts. Any other
   // edit is fine: the run starts with the job as it is now (`current`).
-  if (!now || !current || current.paused || current.gate !== job.gate) return;
+  if (!now || !current || current.paused || current.gate !== job.gate) return patchJob();
   // Its place could not be reached (the computer is offline, SSH failed): no run this time and no check counted. A run
   // could not start there either, and a gate that could not look must not start a paid run.
   if (result.unreachable) {
     console.log(`[gate] ${t.id} ${job.id}: ${result.unreachable}; no run this time`);
-    return;
+    return patchJob();
   }
   const d = gateDecision(result);
   // Care (care.ts): a gate that errors or times out is a failure (the run still starts with a note).
@@ -9297,10 +9402,6 @@ export async function gated(t: Task, job: WorkflowJob, check = runGate, launch =
   if (gf) careFailure(t, { kind: gf, job: job.id, cron: job.cron, text: `${gf === 'gate-timeout' ? 'The gate did not finish in time' : `The gate exited with ${result.code}`}: ${clipEnd((result.err || result.out).trim(), 800) || '(no output)'}` });
   bumpTally(t.id, job.id, 'checks');
   const at = Date.now();
-  const patchJob = (p: Partial<WorkflowJob>) => {
-    const cur = getTask(t.id)?.workflow;
-    if (cur) updateTask(t.id, { workflow: { jobs: cur.jobs.map((j) => (j.id === job.id ? { ...j, ...p } : j)) } });
-  };
   if (!d.run) {
     patchJob({ lastCheckAt: at, skips: (current.skips ?? 0) + 1 });
     return;
@@ -9358,7 +9459,13 @@ function gateAway(t: Task): typeof runGate | null {
       // and an error, which is no answer of the gate.
       let lost = '';
       proc.on('error', (e: Error) => (lost = e.message));
-      const r = await gateResult(proc, timeout, () => proc.kill('SIGKILL'));
+      let held = false;
+      const r = await gateResult(proc, timeout, () => {
+        proc.kill('SIGKILL');
+        // Ended at once: it still waited for the Computer guard's approval, so the gate never ran.
+        held = proc.done;
+      });
+      if (held) return unreachable('the Computer guard has not approved it yet');
       return lost && !r.timedOut ? unreachable(lost) : r;
     };
   }

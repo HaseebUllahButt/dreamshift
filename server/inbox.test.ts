@@ -187,6 +187,18 @@ test('a new message from someone else ends a Later', async () => {
   assert.equal(back.unread, true);
 });
 
+test('Archive and Back to Inbox by the person end a Later, their Undo and an agent do not', async () => {
+  const src = inbox.readInbox(null).sources[0];
+  const { id } = inbox.upsertThread(null, { source: src.id, ext: 'later2', messages: [{ id: 'l3', from: 'Ann', at: 1, text: 'Lunch on Friday?' }] });
+  const until = Date.now() + 3600_000;
+  const edit = async (body: Record<string, unknown>, ctx = LOCAL_CTX) => (await api('POST', `/api/inbox/threads/${id}`, body, ctx)).body.snoozeUntil;
+  assert.equal(await edit({ snoozeUntil: until }), until);
+  assert.equal(await edit({ state: 'done' }, agentCtx), until, 'sorted by an agent');
+  assert.equal(await edit({ state: 'needs', unread: false }), undefined, 'Back to Inbox');
+  assert.equal(await edit({ state: 'done', unread: true, snoozeUntil: until }), until, 'Undo');
+  assert.equal(await edit({ state: 'done', unread: false }), undefined, 'Archive');
+});
+
 test('a new message from someone else: no session of its own; the Inbox manager takes it in its next round, on the cheaper model', async () => {
   assert.deepEqual(await draftModel(null), { provider: 'claude', model: 'sonnet' });
   await api('POST', '/api/inbox/auto', { on: true });
@@ -599,6 +611,9 @@ test('answered: a reply in one Slack thread of a DM does not close the DM', () =
   assert.equal(inbox.isAnswered({ messages: [m('a', 1), m('b', 2, true)] }), true);
   assert.equal(inbox.isAnswered({ messages: [m('a', 1), m('b', 2, true), m('c', 3)] }), false);
   assert.equal(inbox.isAnswered({ messages: [m('a', 1)] }), false);
+  // Sent from here: it answers what was there when it was written (`upTo`), not what came in until it went out.
+  assert.equal(inbox.isAnswered({ messages: [m('a', 1), m('b', 2), { ...m('c', 3, true), upTo: at(1) }] }), false);
+  assert.equal(inbox.isAnswered({ messages: [m('a', 1), m('b', 2), { ...m('c', 3, true), upTo: at(2) }] }), true);
   // A ready draft newer than my last message: a reply is still due.
   assert.equal(inbox.isAnswered({ messages: [m('a', 1), m('b', 2, true)], draft: { text: 'y', at: at(3), by: 'agent', state: 'ready' } as never }), false);
 });

@@ -5,6 +5,7 @@ import { DrawerHead, FrameNav, SideBrand, SideNewChat, SideViews } from "./SideC
 import { BotDetails, BotTopBento, type BentoViewKind } from "./BotDetails.tsx";
 import type { AskGoal } from "./BotGoal.tsx";
 import { expression } from "./botface.ts";
+import { hasNewLimit, readLimitSeen } from "./limitseen.ts";
 import { ariaKeys, keyText, isPanelKey, modKey, numberKey, onlyModKey } from "./keys.ts";
 import { buildBotSidebar, isModHoldEnd, isModHoldKey, jumpDigit, jumpIndexMap, jumpLabel, MOD_HOLD_DELAY_MS, type BotFolderNode } from "./sidejump.ts";
 import { environmentsAction } from "./envaction.ts";
@@ -29,7 +30,8 @@ import {
 } from "./api.ts";
 import { Chat, EXPLAIN, PICK_SEND, PICK_TOGGLE, type CardRef } from "./Chat.tsx";
 import { clip } from "../shared/text/clip.ts";
-import { keepMessage, messageBody, takeBackSent } from "./imagerefs.ts";
+import { keepMessage, takeBackSent } from "./imagerefs.ts";
+import { holdsParagraph } from "./draftmerge.ts";
 import { DROP_QUOTE, QUOTE_MSG, QUOTE_SELECTION } from "./quote.ts";
 import { changesFold, chatOf as storedChat, endSync, finishSync, hasChat, liveEvent, loadedChats, loadedVersion, olderOf, onOverCap, setChat as storeChat, setOlder, startSync, updateChat, versionOf } from "./eventstore.ts";
 import { chatLoadError, chatsToTrim, newerVersion, openChatToLoad, prependPage, reloadOnReconnect, trimChat } from "./chatload.ts";
@@ -152,6 +154,7 @@ import { DONE_WINDOWS, GROUPINGS, ORDER_FIELDS, TODOS_DISPLAY, TODOS_GROUP, TODO
 import { FolderPick, SideSort } from "./SideSort.tsx";
 import { SessionMenu } from "./SessionMenu.tsx";
 import { isUnread, newsAt } from "./unread.ts";
+import { projectOf } from "./projects.ts";
 import { DEFAULT_SIDEBAR, NO_FOLDER, addFolder, moveToFolder, sectionize, sidebarEntries, sidebarOf, updateProject, withGroupProjects } from "./sidesort.ts";
 import { Badge as InboxBadge, INBOX_EVENT, InboxList, InboxNoSession, InboxThreadPane, inboxOpensChannels, useInbox } from "./InboxPage.tsx";
 import { SendingToast, UndoSendRow } from "./SendTiming.tsx";
@@ -185,7 +188,8 @@ import { watchDictationEdits } from "./dictlearn.ts";
 import { history as undoHistory, isMuted, quote, record, recordCant, samePick, undoable, undoLast, undoNewChat } from "./undo.ts";
 import { startChatWithUndo } from "./undoapi.ts";
 import { drawerShown, readHidden, setHidden, SIDE_HIDDEN_KEY, SIDE_ROW_NAME, SIDE_ROWS, SIDEBAR_GROUP_ROWS, type SideRow } from "./sidehide.ts";
-import { canResume, canStop, KeptUnsent, patches, renameTitle, TaskActions, useOptimisticEvents, useOptimisticTasks } from "./optimistic.ts";
+import { canResume, canStop, KeptUnsent, patches, reminderRestore, renameTitle, TaskActions, useOptimisticEvents, useOptimisticTasks } from "./optimistic.ts";
+import { unreadSent } from "./outbox.ts";
 import { setTasks, useSharedList, useTaskList } from "./taskstore.ts";
 import { isEndedBot, TaskRow, WORKING_HEAD, type RowActions } from "./TaskRow.tsx";
 import { useStableHandlers } from "./stable.ts";
@@ -688,8 +692,11 @@ export function App() {
   // Starts still sending or recovering (their project and schedule): a reload now puts the draft back under New task, not under a task that
   // may never exist (keepDraft, #2976).
   const starting = useRef(new Map<string, PendingStart>());
-  const takeDraft = useCallback((draft: Draft) => {
-    setWaiting((list) => list.filter((d) => d !== draft));
+  const takeDraft = useCallback((taken: Draft | null, parked: Draft | null) => {
+    setWaiting((list) => {
+      const rest = list.filter((d) => d !== taken);
+      return parked ? [parked, ...rest] : rest;
+    });
   }, []);
   // Report a bug (web/BugReport.tsx): open with its picture, taken before the dialog shows.
   const [report, setReport] = useState<ReportOpen | null>(null);
@@ -715,13 +722,13 @@ export function App() {
   // The big screens are pages with an address (web/route.ts): #/settings/<id>, #/setup, #/welcome, #/bots,
   // #/bots/new, #/bots/<id>. A reload keeps the page; Back and Esc go back. Opening one pushes it on the history,
   // switching Settings sections replaces it (Back leaves Settings).
-  const [route, setRoute] = useState<Route>(() => parseRoute(location.hash));
+  const [route, setRoute] = useState<Route>(() => parseRoute(location.hash, inPractice()));
   const routeRef = useRef(route);
   routeRef.current = route;
   useEffect(() => {
     // An old link (#settings=iphone, #/settings/iphone) or an unknown one gets its own address.
     const on = () => {
-      const r = parseRoute(location.hash);
+      const r = parseRoute(location.hash, inPractice());
       if (location.hash && routeHash(r) !== location.hash) history.replaceState(history.state, "", location.pathname + location.search + routeHash(r));
       setRoute(r);
     };
@@ -734,6 +741,7 @@ export function App() {
     };
   }, []);
   const go = useCallback((r: Route, replace = false) => {
+    if (r.page === "welcome" && inPractice()) return;
     if (sameRoute(r, routeRef.current)) return;
     const url = location.pathname + location.search + routeHash(r);
     const depth = (history.state as { tdDepth?: number } | null)?.tdDepth ?? 0;
@@ -2214,6 +2222,9 @@ export function App() {
       const copied = evs.slice(0, at).filter((e) => !("local" in e && e.local));
       keepMessage(id, ev.text);
       storeChat(id, copied);
+      // The service puts the fork into this chat's project (POST /fork): its row shows there at once.
+      const project = from.channel ? null : projectOf(sidebarRef.current, from);
+      if (project) setSidebarSort((x) => ({ ...x, taskProjects: { ...x.taskProjects, [id]: project } }));
       setSelected(id);
       flash(tr("Forked into a new chat"), { undo: true });
       let made: Promise<unknown> = Promise.resolve();
@@ -2739,9 +2750,11 @@ export function App() {
   useEffect(() => {
     if (!loaded || !setupLoaded) return;
     const ids = new Set(limited.map((t) => t.id));
-    const seen = limitSeen.current;
+    // After a reload the hits from before it are in the browser's storage: they are not new.
+    const seen = limitSeen.current ?? readLimitSeen(store.get("limitSeen"));
     limitSeen.current = ids;
-    if (![...ids].some((id) => !seen?.has(id))) return;
+    store.set("limitSeen", JSON.stringify([...ids]));
+    if (!hasNewLimit(ids, seen)) return;
     // Server mode switches the account by itself at a limit: a short notice, never a window that opens on its own.
     // No model connected at all (#1361): no usage limit to wait for, the same words as the chat's banner.
     if (server && limited.every((t) => t.limitNoModel)) flash(tr("No AI model is connected yet · ⇧A connect a model"));
@@ -4195,23 +4208,27 @@ export function App() {
       },
     );
   }, [task, denied, changePanel, closeShell, flash, instanceOf]);
-  // Undo (Z): one history for the whole app (undo.ts). An archive / reminder change keeps the task's state from before
-  // it; Z puts that back and opens the task where it then is.
+  // Undo (Z): one history for the whole app (undo.ts). An archive change keeps the task's state from before it; a
+  // reminder change (`reminder`) keeps the chat's current state and never starts a turn, since a reminder does not
+  // stop one. Z puts the change back and opens the task where it then is.
   // `what` is one key with {title} (the task's quoted title goes in), e.g. "Archived {title}".
-  const remember = useCallback((t: Task, what: string, vars: Record<string, string> = {}, reminder = false, jobs = false) => {
+  const remember = useCallback((t: Task, what: string, vars: Record<string, string> = {}, opts: { reminder?: boolean; renameBack?: boolean; jobs?: boolean } = {}) => {
     const before = { id: t.id, title: t.title, status: t.status, pending: t.pending, remindAt: t.remindAt ?? null, remindThen: t.remindThen ?? null, busy: !!t.busy };
     // Working between turns (no turn running): the archive's stop ends that, so Undo brings it back stopped, with
     // Resume, as the service does (routes/tasks.ts restore, #2616).
-    if (before.status === "working" && !before.busy) Object.assign(before, { status: "input", pending: "stopped" });
+    if (!opts.reminder && before.status === "working" && !before.busy) Object.assign(before, { status: "input", pending: "stopped" });
     // A reminder may rename the task for Later (server runner.ts); taking the reminder back takes that name back too.
     record(tr(what, { ...vars, title: quote(t.title) }), async () => {
-      if (!tasksRef.current.some((x) => x.id === before.id)) throw new Error(tr("The chat is gone."));
-      const fields = { status: before.status, pending: before.pending, remindAt: before.remindAt, remindThen: before.remindThen };
-      const p = mutateRef.current(before.id, fields, () => api.restore(before.id, { ...fields, resume: before.busy, ...(jobs ? { jobs } : {}) }));
       const now = tasksRef.current.find((x) => x.id === before.id);
-      if (reminder && now && now.title !== before.title) void api.rename(before.id, before.title).catch(() => {});
-      const back = { ...before, remindAt: before.remindAt ?? undefined } as unknown as Task;
-      setTab(before.busy ? "working" : viewOf(back, Date.now()));
+      if (!now) throw new Error(tr("The chat is gone."));
+      const body = opts.reminder
+        ? reminderRestore(before, now)
+        : { status: before.status, pending: before.pending, remindAt: before.remindAt, remindThen: before.remindThen, resume: before.busy, ...(opts.jobs ? { jobs: true } : {}) };
+      const fields = { status: body.status, pending: body.pending, remindAt: body.remindAt, remindThen: body.remindThen };
+      const p = mutateRef.current(before.id, fields, () => api.restore(before.id, body));
+      if (opts.renameBack && now.title !== before.title) void api.rename(before.id, before.title).catch(() => {});
+      const back = { ...(opts.reminder ? now : before), ...fields, remindAt: body.remindAt ?? undefined } as unknown as Task;
+      setTab(!opts.reminder && before.busy ? "working" : viewOf(back, Date.now()));
       setSelected(before.id);
       await p;
     });
@@ -4237,7 +4254,7 @@ export function App() {
     try {
       const k = `draft:${taskId}`;
       const now = localStorage.getItem(k)?.trim();
-      if (!now?.includes(t)) localStorage.setItem(k, now ? `${t}\n\n${now}` : t);
+      if (!holdsParagraph(now ?? "", t)) localStorage.setItem(k, now ? `${t}\n\n${now}` : t);
     } catch {
       // storage blocked
     }
@@ -4251,7 +4268,7 @@ export function App() {
   const recordSent = useCallback(
     (taskId: string, text: string, what: string) =>
       record(what, async () => {
-        const ev = [...(storedChat(taskId) ?? [])].reverse().find((e): e is Extract<ChatEvent, { kind: "user" }> => e.kind === "user" && !!(e as { queued?: boolean }).queued && messageBody(e.text).trim() === text.trim());
+        const ev = unreadSent((storedChat(taskId) ?? []).filter((e) => e.kind === "user"), text);
         if (!ev) throw new Error(tr("The agent already read it."));
         await patchNowRef.current(taskId, ev.id, { hidden: "cancelled" }, () => api.cancelQueued(taskId, ev.id));
         takeBackSent(taskId, ev.text);
@@ -4403,7 +4420,7 @@ export function App() {
       }
       if (denied(t, "schedule")) return;
       const name = t.bot?.name ?? t.title;
-      remember(t, "Ended the Bot {name}", { name }, false, true);
+      remember(t, "Ended the Bot {name}", { name }, { jobs: true });
       flash(tr("Ended the Bot {name}", { name }), { undo: true });
       void mutate(t.id, { ...patches.archive(), ...patches.unschedule() }, () => api.archiveBot(t.id)).catch((e) => flash((e as Error).message));
     },
@@ -4663,7 +4680,7 @@ export function App() {
       if (!task) return;
       setRemind(false);
       if (denied(task, "remind")) return;
-      remember(task, until === null ? "Removed the reminder of {title}" : "Reminder {when} for {title}", { when: until === null ? "" : whenAt(until) }, until !== null);
+      remember(task, until === null ? "Removed the reminder of {title}" : "Reminder {when} for {title}", { when: until === null ? "" : whenAt(until) }, { reminder: true, renameBack: until !== null });
       if (until === null) {
         flash(tr("Reminder removed"), { undo: true });
         await mutate(task.id, patches.unremind(), () => api.action(task.id, "unremind")).catch((e) => flash((e as Error).message));
@@ -4758,7 +4775,7 @@ export function App() {
       }
       // The message and the answered card show now; the service gets them in the background.
       // Files still uploading: the typed text shows now, the reply goes when they are up and then shows them too.
-      recordSent(task.id, text, card?.kind === "ask" ? `Answered “${clip(card.question, 40)}”` : "Sent a message");
+      recordSent(task.id, text, card?.kind === "ask" ? tr("Answered “{question}”", { question: clip(card.question, 40) }) : tr("Sent a message"));
       const p = mutate(task.id, patches.reply(mode), () =>
         sendNow(task.id, text, mode, askId, (key, sent) => api.reply(task.id, sent, mode, askId, undefined, key), undefined, full),
       );
@@ -4824,7 +4841,7 @@ export function App() {
       if (!task) return;
       const text = withNote(reply, note);
       decided(task, tr("Sent"), false);
-      recordSent(task.id, text, `Picked “${clip(reply, 40)}”`);
+      recordSent(task.id, text, tr("Picked “{option}”", { option: clip(reply, 40) }));
       void mutate(task.id, patches.reply("continue"), () =>
         sendNow(task.id, text, "continue", askId, (key) => api.reply(task.id, reply, "continue", askId, note, key)),
       ).catch((e) => {
@@ -6736,13 +6753,13 @@ export function App() {
         hint: undefined,
         run: () => setSettings("behavior"),
       },
-      {
+      ...(!inPractice() ? [{
         id: "tour",
         label: tr("Welcome tour"),
         group: "Dreamshift",
         hint: undefined,
         run: () => setTour(true),
-      },
+      }] : []),
       // The demo (web/demo.html): the app with sample tasks, answered in the page. Its own page leaves it (⇧⌘L). In a
       // browser it opens in a new tab, so someone can try Dreamshift next to the real tasks; the desktop app has it on its
       // start page and the welcome tour's first screen (its own copy of the page, electron/main.cjs openDemo).
@@ -7877,11 +7894,13 @@ export function App() {
             </SetGroup>
             )}
             <SetGroup title={tr("Help")}>
-              <SetRow label={tr("Welcome tour")}>
-                <Button size="sm" onClick={() => setTour(true)}>
-                  {tr("Start##verb")}
-                </Button>
-              </SetRow>
+              {!inPractice() && (
+                <SetRow label={tr("Welcome tour")}>
+                  <Button size="sm" onClick={() => setTour(true)}>
+                    {tr("Start##verb")}
+                  </Button>
+                </SetRow>
+              )}
               <SetRow label={tr("Privacy policy")}>
                 <Button size="sm" onClick={() => window.open(PRIVACY_URL, "_blank", "noreferrer")} tip={tr("Opens dreamshift.dev in your browser")}>
                   {tr("Open")}
@@ -8241,8 +8260,11 @@ export function App() {
     tasks: tasks.filter((t) => (t.openTodos?.length || t.doneTodos?.length) && (!mp || isMine(t))),
     all: tasks,
     onOpen: (t: Task) => {
-      const full = tasks.find((x) => x.id === t.id);
+      const existing = tasks.find((x) => x.id === t.id);
+      // A chat just started from a to-do (Let an agent do it) is not in the list yet: put it in now (as buildBot).
+      const full = existing ?? (t.status ? t : undefined);
       if (!full) return flash(tr("That chat is gone."));
+      if (!existing) setTasks((l) => (l.some((x) => x.id === t.id) ? l : [t, ...l]));
       setCreating(false);
       leaveListPage();
       setTab(viewFor(full, isMultiplayer() ? myId() : null, Date.now()));
@@ -8261,6 +8283,11 @@ export function App() {
   const taskPageProps = {
     now,
     loading: !loaded,
+    query,
+    onClearSearch: () => {
+      setQuery("");
+      searchRef.current?.focus();
+    },
     where: (t: Task) => (t.bot ? t.bot.name : t.incognito ? "Incognito" : folderName(t.cwd)),
     owner: (t: Task) => (mp && !isMine(t) ? personName(t.owner) : null),
     onOpen: (t: Task) => {
@@ -8408,7 +8435,7 @@ export function App() {
     <IssuesPage tasks={tasks} tasksLoaded={loaded} multi={mp} onOpenTask={todoProps.onOpen} removeChat={removeChat} flash={flash} onBack={() => closePage("todos")} onBeside={() => showSide()} />
   ) : laterPage ? (
     <LaterPage {...taskPageProps} tasks={byTab.reminders} onBack={() => closePage("later")} onBackNow={(t) => {
-      remember(t, "Brought back {title}");
+      remember(t, "Brought back {title}", {}, { reminder: true });
       mutate(t.id, patches.unremind(), () => api.action(t.id, "unremind")).then(() => flash(tr("Back in Needs you: {title}", { title: t.title })), (e) => flash((e as Error).message));
     }} />
   ) : flowsPage ? (
@@ -8501,7 +8528,7 @@ export function App() {
       ),
     openSide: (id: string) => setSelected(id),
     newSide: () => void newSideChat(),
-    closeSide: (t: Task) => (t.id === task?.id ? void archive() : void mutate(t.id, patches.archive(), () => api.action(t.id, "archive")).catch((e) => flash((e as Error).message))),
+    closeSide: (t: Task) => (t.id === task?.id ? void archive() : archiveSideChat(t)),
     expandBot: (view?: BentoViewKind, param?: string) => {
       setBotInitialView(view ? { view, param, nonce: Date.now() } : null);
       setPanel(true);
@@ -8628,7 +8655,7 @@ export function App() {
         // Side chats (N): the tab when the task has some, else a new one.
         ...(!phone && !task.channel && !task.incognito && task.status !== "archived" ? [{ id: "chat" as const, keys: "N", run: () => (sideTabs.length ? openTool("chat") : void newSideChat()) }] : []),
       ] as Omit<LauncherItem, "label" | "icon">[]).map((it) => ({ ...it, label: tr(TOOL_LOOK[it.id].label), icon: TOOL_LOOK[it.id].icon }));
-  const searchCtx = { server, mp, electron: inElectron };
+  const searchCtx = { server, mp, electron: inElectron, practice: inPractice() };
   // ⌘K finds settings rows too (web/settingssearch.ts): typed only, below the commands.
   const settingRows = settingsRows(settingsSections, searchCtx, catalogEntries(mp, catalogServices));
   const settingCommands = (q: string): PaletteCommand[] =>
@@ -9492,7 +9519,7 @@ export function App() {
             onSettings={chromeOn.settings}
             onModels={chromeOn.models}
             onShortcuts={chromeOn.shortcuts}
-            onTour={chromeOn.tour}
+            onTour={inPractice() ? undefined : chromeOn.tour}
             onReport={chromeOn.report}
             onSignOut={servers.signOut ? chromeOn.signOut : undefined}
           />

@@ -273,8 +273,14 @@ function linkShown(href, label) {
   const plain = decodeEntities(to).replace(/^https?:\/\/(?:www\.)?/i, '').replace(/\/$/, '').toLowerCase()
   const text = tidyText(label).toLowerCase()
   if (!text || !plain) return ''
-  // Shown means the address itself, not a longer one that starts with it ("x.co" is not shown by "x.com").
-  for (let i = text.indexOf(plain); i >= 0; i = text.indexOf(plain, i + 1)) if (!/[\w./-]/.test(text[i + plain.length] ?? '')) return ''
+  // Check both ends: billing.example.com and sales-team@example.com show different addresses.
+  for (let i = text.indexOf(plain); i >= 0; i = text.indexOf(plain, i + 1)) {
+    if (/[\w./-]/.test(text[i + plain.length] ?? '')) continue
+    // Only web links can omit the scheme and www. Keep the lookback bounded for long labels.
+    const before = text.slice(Math.max(0, i - ' https://www.'.length), i)
+    const prefix = /^mailto:/i.test(href) ? before : before.replace(/(?:https?:\/\/)?(?:www\.)?$/, '')
+    if (!/[\p{L}\p{M}\p{N}_.@+\/-]$/u.test(prefix)) return ''
+  }
   return ` (${to})`
 }
 
@@ -284,7 +290,7 @@ function htmlToText(h) {
   const t = dropBlocks(noComments, hiddenTags(), true)
     .replace(/<(?:br|hr)(?:[\t\n\f\r ][^<>]*)?\/?>/gi, '\n')
     .replace(/<\/(p|div|li|tr|table|h\d|blockquote)>/gi, '\n')
-    .replace(/<\/t[dh]>/gi, ' ')
+    .replace(/<\/t[dh][\t\n\f\r ]*>/gi, ' ')
   // A block opening tag breaks a line after inline text, but adds no blank line after another block.
   let end = 0, hasText = false
   // The open link: its target as written (decoded once with the rest) and the text it shows so far.
@@ -307,6 +313,8 @@ function htmlToText(h) {
       href = null
       return shown
     }
+    // HTML allows the next cell to close the previous one. tidyText folds adjacent spaces.
+    if (hasText && /^<t[dh][\t\n\f\r >]/i.test(tag)) return ' '
     if (!hasText || !/^<(?:p|div|li|table|h[1-6])(?:[\t\n\f\r >])/i.test(tag)) return ''
     hasText = false
     return '\n'
@@ -339,9 +347,10 @@ function bodyPart(p, type, skip) {
   return null
 }
 
+const isAttachment = (p) => Boolean(p.filename) || /^\s*attachment\b/i.test(header(p, 'Content-Disposition'))
+
 /** The readable body of a Gmail message payload: text/plain first, else text/html as text. */
 export function bodyOf(payload) {
-  const isAttachment = (p) => Boolean(p.filename) || /^\s*attachment\b/i.test(header(p, 'Content-Disposition'))
   const plain = bodyPart(payload, 'text/plain', isAttachment)
   if (plain && tidyText(plain)) return tidyText(plain)
   const html = bodyPart(payload, 'text/html', isAttachment)
@@ -509,7 +518,7 @@ const GMAIL = 'https://gmail.googleapis.com/gmail/v1/users/me'
 // below GMAIL_UNITS_PER_MIN, spends at most RUN_UNITS per run (runs every 2 minutes, more after a send), waits and
 // retries on 403 quota / 429 (Retry-After, else backoff), and when it is still limited it stops the run and keeps what
 // it read: the cursor moves on and the threads not read yet wait in `pending` for the next run.
-export const GMAIL_COST = { profile: 1, history: 2, list: 10, thread: 10, modify: 10 }
+export const GMAIL_COST = { profile: 1, history: 2, list: 10, thread: 10, modify: 10, batch: 50 }
 export const GMAIL_UNITS_PER_MIN = 4000
 /** Units one run may spend; the pacer lets this many go at once before it spaces requests out. */
 export const RUN_UNITS = 1500
@@ -607,6 +616,19 @@ const pendingOf = v => {
   return out.slice(0, PENDING_MAX)
 }
 
+/** The messages that came into `label` after the history id `cursor`; `whole`: false when there are more than 5 pages. */
+async function addedSince(get, cursor, label) {
+  const added = []
+  let page = ''
+  for (let i = 0; i < 5; i++) {
+    const h = await get(`/history?startHistoryId=${encodeURIComponent(cursor)}&historyTypes=messageAdded&labelId=${label}&maxResults=500${page ? `&pageToken=${page}` : ''}`, GMAIL_COST.history)
+    for (const e of h.history ?? []) for (const a of e.messagesAdded ?? []) if (a.message?.threadId) added.push(a.message)
+    if (!h.nextPageToken) return { added, whole: true }
+    page = h.nextPageToken
+  }
+  return { added, whole: false }
+}
+
 export async function syncGmail(src, c, { fetcher = fetch, dir = CONFIG_DIR, now = Date.now(), clock = Date.now, sleep, deadline, budget, perMinute } = {}) {
   const token = await googleToken(c, fetcher, dir)
   const pacer = gmailPacer({ clock, sleep, budget, perMinute, deadline: deadline ?? clock() + RUN_MS })
@@ -634,18 +656,9 @@ export async function syncGmail(src, c, { fetcher = fetch, dir = CONFIG_DIR, now
       // it was answered (answeredToDone in server/inbox.ts). SENT brings its thread in too; one not in the inbox
       // reads as nothing (gmailThread). One label per history request, so two walks from the same cursor.
       for (const label of ['INBOX', 'SENT']) {
-        let page = ''
-        let walked = false
-        for (let i = 0; i < 5; i++) {
-          const h = await get(`/history?startHistoryId=${encodeURIComponent(src.cursor)}&historyTypes=messageAdded&labelId=${label}&maxResults=500${page ? `&pageToken=${page}` : ''}`, GMAIL_COST.history)
-          for (const e of h.history ?? []) for (const a of e.messagesAdded ?? []) if (a.message?.threadId) ids.add(a.message.threadId)
-          if (!h.nextPageToken) {
-            walked = true
-            break
-          }
-          page = h.nextPageToken
-        }
-        if (!walked) done = false
+        const { added, whole } = await addedSince(get, src.cursor, label)
+        for (const m of added) ids.add(m.threadId)
+        if (!whole) done = false
       }
       // More than one run can read (a long outage, a mail burst): a catch-up of the newest threads instead.
       if (!done || ids.size > MAX_THREADS) ids = null
@@ -878,6 +891,11 @@ export const slackToken = c => {
   return t
 }
 
+/** The day for a Slack search's `after:` that finds everything since `ms`. `after:` leaves out the day it names and
+ *  seems to read it in the member's own zone, where it can still be the day before the UTC one: so two days back.
+ *  The caller drops what is older than `ms`. */
+export const slackAfterDay = ms => new Date(ms - 2 * DAY).toISOString().slice(0, 10)
+
 export async function syncSlack(src, c, { fetcher = fetch, now = Date.now() } = {}) {
   const token = slackToken(c)
   const auth = await slackCall(fetcher, token, 'auth.test')
@@ -885,8 +903,8 @@ export async function syncSlack(src, c, { fetcher = fetch, now = Date.now() } = 
   const since = src.cursor ?? String((now - FIRST_DAYS * DAY) / 1000)
   // Slack's search index lags a little: every run looks 5 minutes back too (messages merge by id, nothing doubles).
   const from = String(Number(since) - (src.cursor ? OVERLAP_S : 0))
-  // search's after: is by day and exclusive; a day earlier, then the exact cut by ts.
-  const day = new Date(Number(from) * 1000 - DAY).toISOString().slice(0, 10)
+  // By whole days here (slackAfterDay), then the exact cut by ts (slackHits).
+  const day = slackAfterDay(Number(from) * 1000)
   const matches = []
   let complete = false
   for (let page = 1; page <= 3; page++) {
@@ -1215,11 +1233,11 @@ async function sendGmail(s, c, { fetcher, dir }) {
     let total = 0
     for (const [i, f] of mailParts(m?.payload).files.entries()) {
       if (keep && !keep.has(i)) continue
-      if (!f.id || total + f.size > MAX_FORWARD) {
+      if ((!f.id && f.data === undefined) || total + f.size > MAX_FORWARD) {
         skipped.push(f.name)
         continue
       }
-      const att = await get(`/messages/${encodeURIComponent(m.id)}/attachments/${encodeURIComponent(f.id)}`)
+      const att = f.id ? await get(`/messages/${encodeURIComponent(m.id)}/attachments/${encodeURIComponent(f.id)}`) : f
       total += f.size
       files.push({ name: f.name, mime: f.mime, data: att.data })
     }
@@ -1360,9 +1378,22 @@ export async function sendReply(s, { fetcher = fetch, dir = CONFIG_DIR } = {}) {
   }
 }
 
+/** The mails in the thread `ext` that came into the Gmail inbox after the last sync and that the Inbox does not have. */
+async function unseenIn(get, { ext, cursor, messages = [] }) {
+  try {
+    const { added } = await addedSince(get, cursor, 'INBOX')
+    return new Set(added.filter(m => m.threadId === ext && !messages.includes(m.id)).map(m => m.id))
+  } catch (e) {
+    if (e.status !== 404) throw e
+    return new Set() // the cursor is too old: the whole thread, like without one
+  }
+}
+
 /** What the person does in the Inbox, done in the real mailbox too (Gmail: labels; Slack: read). Actions: `archive` (out of
  *  the inbox), `inbox` (back in it), `read`, `unread`. Slack has no inbox: only `read` of a direct message (conversations.mark up to `ts`).
- *  {channel, connector, account, ext, action, ts?} */
+ *  `cursor` (the last sync's) and `messages` (the ids the Inbox has): `archive` and `read` leave out a mail that came
+ *  in after that sync, so the next one still brings it.
+ *  {channel, connector, account, ext, action, ts?, cursor?, messages?} */
 const GMAIL_LABELS = { archive: { removeLabelIds: ['INBOX'] }, inbox: { addLabelIds: ['INBOX'] }, read: { removeLabelIds: ['UNREAD'] }, unread: { addLabelIds: ['UNREAD'] } }
 export async function mirrorAction(a, { fetcher = fetch, dir = CONFIG_DIR, clock = Date.now, sleep } = {}) {
   const c = a?.connector ? connectorsOf(dir)[a.connector] : null
@@ -1372,7 +1403,17 @@ export async function mirrorAction(a, { fetcher = fetch, dir = CONFIG_DIR, clock
       const token = await googleToken(c, fetcher, dir)
       // A label change is safe to repeat: on a quota answer it waits and tries again, for at most 30 s.
       const pacer = gmailPacer({ clock, sleep, deadline: clock() + 30_000 })
-      await gmailCall(fetcher, token, pacer, `/threads/${encodeURIComponent(a.ext)}/modify`, GMAIL_COST.modify, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(GMAIL_LABELS[a.action]) })
+      const get = (p, cost) => gmailCall(fetcher, token, pacer, p, cost)
+      const post = (p, cost, body) => gmailCall(fetcher, token, pacer, p, cost, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+      const labels = GMAIL_LABELS[a.action]
+      const thread = `/threads/${encodeURIComponent(a.ext)}`
+      const unseen = labels.removeLabelIds && a.cursor ? await unseenIn(get, a) : new Set()
+      if (!unseen.size) await post(`${thread}/modify`, GMAIL_COST.modify, labels)
+      else {
+        const all = (await get(`${thread}?format=minimal`, GMAIL_COST.thread)).messages ?? []
+        const ids = all.filter(m => !unseen.has(m.id) && labels.removeLabelIds.some(l => m.labelIds?.includes(l))).map(m => m.id)
+        if (ids.length) await post('/messages/batchModify', GMAIL_COST.batch, { ids, ...labels })
+      }
       return { ok: true }
     }
     // Only a direct message (ext = the channel alone): in a channel or a sub-thread, conversations.mark would mark the
@@ -1446,18 +1487,21 @@ const MAX_INLINE_N = 8
  *  image, so a small mail that names one image a thousand times would grow to hundreds of MB; the input limits above
  *  only cover what is fetched. 8 images of MAX_INLINE, each named once, fit. */
 export const MAX_INLINE_TOTAL = 8_000_000
-// A shorter Content-ID must not consume the start of another image's address.
+function decodeCid(raw) {
+  if (!raw.includes('%')) return raw
+  try { return decodeURIComponent(raw) } catch { return raw }
+}
+// A shorter Content-ID must not consume the start of another image's address,
+// and cid: URLs may percent-encode Content-ID characters (RFC 2392, e.g. %40 for @).
 function splitCid(html, ref) {
-  const chunks = []
-  let start = 0
   const id = ref.slice(4)
   if (!id) return [html]
-  for (let i = html.indexOf(id); i !== -1; i = html.indexOf(id, i + id.length)) {
-    if (i - 4 < start || html.slice(i - 4, i).toLowerCase() !== 'cid:') continue
-    const end = i + id.length
-    if (end < html.length && !/["'\s>)]/.test(html[end])) continue
-    chunks.push(html.slice(start, i - 4))
-    start = end
+  const chunks = []
+  let start = 0
+  for (const m of html.matchAll(/(?<![A-Za-z0-9+.-])cid:([^"'\s>)]+)/gi)) {
+    if (m[1] !== id && decodeCid(m[1]) !== id) continue
+    chunks.push(html.slice(start, m.index))
+    start = m.index + m[0].length
   }
   chunks.push(html.slice(start))
   return chunks
@@ -1469,11 +1513,15 @@ export function mailParts(payload) {
   const walk = p => {
     if (!p) return
     const type = String(p.mimeType ?? '').toLowerCase()
-    const cid = header(p, 'Content-ID').replace(/^<|>$/g, '')
+    const cid = header(p, 'Content-ID').trim().replace(/^<|>$/g, '').trim()
     const disp = header(p, 'Content-Disposition').toLowerCase()
     const inline = cid && type.startsWith('image/') && !disp.startsWith('attachment')
     if (inline || p.filename) {
       const f = { name: p.filename || '', size: p.body?.size ?? 0, mime: type, id: p.body?.attachmentId }
+      if (!f.id && typeof p.body?.data === 'string') {
+        f.data = p.body.data
+        f.size = Math.max(f.size, Buffer.byteLength(f.data, 'base64url'))
+      }
       if (inline) out.inline.push({ ...f, cid })
       else out.files.push(f)
     }
@@ -1482,12 +1530,12 @@ export function mailParts(payload) {
     for (const c of p.parts ?? []) walk(c)
   }
   walk(payload)
-  out.html = bodyPart(payload, 'text/html', (p) => Boolean(p.filename))
+  out.html = bodyPart(payload, 'text/html', isAttachment)
   // An attached photo can have a Content-ID too: a named image that the HTML does not show is an attachment.
   const attached = f => f.name && splitCid(out.html ?? '', `cid:${f.cid}`).length === 1
   for (const { cid: _, ...f } of out.inline.filter(attached)) out.files.push(f)
   out.inline = out.inline.filter(f => !attached(f))
-  out.text = bodyPart(payload, 'text/plain', (p) => Boolean(p.filename))
+  out.text = bodyPart(payload, 'text/plain', isAttachment)
   return out
 }
 
@@ -1513,10 +1561,10 @@ export async function readMail(a, { fetcher = fetch, dir = CONFIG_DIR } = {}) {
           const chunks = splitCid(html, `cid:${img.cid}`)
           const n = chunks.length - 1
           // An image that would not fit stays a cid: address and is not fetched (Gmail's size is the decoded size).
-          if (!n || !img.id || img.size > MAX_INLINE || budget <= 0 || n * Math.ceil((img.size * 4) / 3) > room) continue
+          if (!n || (!img.id && !img.data) || img.size > MAX_INLINE || budget <= 0 || n * Math.ceil((img.size * 4) / 3) > room) continue
           budget--
           try {
-            const att = await get(`/messages/${encodeURIComponent(m.id)}/attachments/${encodeURIComponent(img.id)}`)
+            const att = img.id ? await get(`/messages/${encodeURIComponent(m.id)}/attachments/${encodeURIComponent(img.id)}`) : img
             const data = String(att.data ?? '').replace(/-/g, '+').replace(/_/g, '/')
             const address = `data:${img.mime};base64,${data}`
             if (data.length > Math.ceil((MAX_INLINE * 4) / 3) + 4 || n * address.length > room) continue

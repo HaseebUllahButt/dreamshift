@@ -1115,6 +1115,7 @@ class MainActivity : ComponentActivity() {
         val actions = remember(id, personal.routeMode) {
             TaskActions(
                 later = { store.remind(id, it) },
+                unremind = { store.unremind(id) },
                 archive = { store.archive(id) },
                 unarchive = { store.unarchive(id) },
                 stop = { store.stop(id) },
@@ -1254,6 +1255,7 @@ class MainActivity : ComponentActivity() {
                     banner,
                     onOpen = { store.notificationTap.value = Store.NotificationTap(null, banner.id) },
                     onLater = store::laterHeadsUp,
+                    onTyping = store::setHeadsUpTyping,
                     peek = dev.taskdesk.mobile.ui.PeekActions(store::openAskOf) { text, askId -> store.quickAnswer(banner, text, askId) },
                     offline = offline,
                 )

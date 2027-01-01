@@ -279,13 +279,13 @@ export async function githubRepos(person: Person | undefined): Promise<{ name: s
 }
 
 /** A person for a GitHub login: alone, the own login is "me"; on a shared server each person's own login. */
-async function personByGithub(person: Person | undefined): Promise<(login: string) => string | null> {
+async function personByGithub(): Promise<(login: string) => string | null> {
   if (!isMultiplayer()) {
     const mine = (await githubLoginNow(undefined))?.toLowerCase();
     return (l) => (mine && l.toLowerCase() === mine ? 'me' : null);
   }
   const people = listPeople();
-  if (person) await githubLoginNow(person);
+  await Promise.all(people.map((p) => githubLoginNow(p)));
   return (l) => people.find((p) => githubLogin(p)?.toLowerCase() === l.toLowerCase())?.id ?? null;
 }
 
@@ -301,7 +301,7 @@ export async function importGithub(personId: string | null, repos: string[]): Pr
   const person = personId && isMultiplayer() ? getPerson(personId) : undefined;
   const list = repos.filter((r) => REPO.test(r));
   if (!list.length) throw new Error('Pick at least one repository.');
-  const personOf = await personByGithub(person);
+  const personOf = await personByGithub();
   const items: ImportedIssue[] = [];
   for (const repo of list) {
     // The open issues (pull requests are issues too on GitHub's list: left out).
@@ -466,13 +466,13 @@ const US_ZONES: Record<string, number> = { est: -300, edt: -240, cst: -360, cdt:
 // brackets too as Notion writes it ("(GMT+5:30)", "(EST)"), and a name in brackets after an offset ("-0500 (EST)").
 const ZONED = /^(.*?(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:\s*([ap]m))?)\s*\(?(?:(z)|(?:utc|gmt)(?:([+-])(\d{1,2})(?::?(\d{2}))?)?|([+-])(\d{2})(?::?(\d{2}))?|([ecmp][sd]t))\)?(?:\s*\([a-z]{3,4}\))?$/i;
 
-/** The day a date cell names, as written (no zone): ISO, Jira's 16/Dec/26, US 12/16/2026 or 12-16-2026 (16/12/2026 with
- *  `dayFirst`), German 16.12.2026, or text with a year ("Dec 16, 2026", "Wed, 16 Dec 2026"). */
+/** The day a date cell names, as written (no zone): ISO, Jira's 16/Dec/26, Excel's 16-Dec-26, US 12/16/2026 or
+ *  12-16-2026 (16/12/2026 with `dayFirst`), German 16.12.2026, or text with a year ("Dec 16, 2026", "Wed, 16 Dec 2026"). */
 function writtenDay(v: string, dayFirst: boolean): string | null {
   let m = /^(\d{4})-(\d{2})-(\d{2})/.exec(v);
   if (m) return ymd(+m[1], +m[2], +m[3]);
-  m = /^(\d{1,2})\/([A-Za-z]{3})[a-z]*\/(\d{2,4})/.exec(v);
-  if (m && MONTHS.includes(m[2].toLowerCase())) return ymd(+m[3], MONTHS.indexOf(m[2].toLowerCase()) + 1, +m[1]);
+  m = /^(\d{1,2})([/-])([A-Za-z]{3})[a-z]*\2(\d{2,4})/.exec(v);
+  if (m && MONTHS.includes(m[3].toLowerCase())) return ymd(+m[4], MONTHS.indexOf(m[3].toLowerCase()) + 1, +m[1]);
   m = NUMERIC_DATE.exec(v);
   if (m) return dayFirst ? ymd(+m[4], +m[3], +m[1]) : ymd(+m[4], +m[1], +m[3]);
   m = /^(\d{1,2})\.(\d{1,2})\.(\d{2,4})/.exec(v);
@@ -490,7 +490,8 @@ function writtenDay(v: string, dayFirst: boolean): string | null {
  *  instant is in `tz` (the person's zone, personZone; the service's own without one). Null for anything else. */
 export function csvDate(s: string, dayFirst = false, tz?: string | null): string | null {
   // "２０２６－１２－１６" from a Chinese or Japanese spreadsheet reads like its ASCII form (web/textin.ts).
-  const v = plainInput(s).trim();
+  // Notion writes a date with an end as "December 16, 2026 → December 18, 2026": the first day counts.
+  const v = plainInput(s.split('→')[0]).trim();
   if (/^\d{10}(?:\d{3})?$/.test(v)) {
     // ClickUp keeps a day without a time at 4:00 where the person set it: in UTC that is still the day before for
     // anyone more than 4 hours east, so a server reads the day in the person's zone (#4696).

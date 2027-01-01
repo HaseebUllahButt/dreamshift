@@ -233,6 +233,16 @@ test('Keeper CSV: with a header, and without one (the fixed column order)', () =
   assert.equal(headless.items[1].title, 'Bank');
 });
 
+test('Keeper CSV without a header: the Shared Folder column keeps its name', () => {
+  const r = read('keeper.csv', lines(
+    ',Bank,bob,fake-pw-20,https://bank.example,,Family Shared,',
+    'Work,Example,alice,fake-pw-21,https://example.com,a note,,TFC:Keeper',
+  ), 'keeper-csv');
+  assert.equal(r.items[0].title, 'Bank');
+  assert.equal(r.items[0].folder, 'Family Shared');
+  assert.equal(r.items[1].folder, 'Work');
+});
+
 test('RoboForm CSV', () => {
   const r = read('RoboForm Export.csv', lines(
     'Name,Url,MatchUrl,Login,Pwd,Note,Folder,RfFieldsV2',
@@ -433,6 +443,32 @@ test('1Password 1PUX: a second 2FA code of an item is kept in the notes', () => 
   const item = { uuid: 'it1', state: 'active', categoryUuid: '001', overview: { title: 'Example' }, details: { loginFields: [], notesPlain: 'a note', sections: [{ title: '', fields: [code('Work', work), code('Home', home)] }] } };
   const r = read('x.1pux', zip({ 'export.data': JSON.stringify({ accounts: [{ vaults: [{ attrs: { name: 'Private' }, items: [item] }] }] }) }), 'onepassword-1pux');
   assert.deepEqual(r.items.map((i) => [i.totp, i.notes]), [[work, `a note\nHome: ${home}`]]);
+});
+
+test('1Password 1PUX: passkeys warn without leaking metadata into notes (#8874)', () => {
+  const item = {
+    uuid: 'it1', state: 'active', categoryUuid: '001',
+    overview: { title: 'GitHub', url: 'https://github.com' },
+    details: {
+      loginFields: [
+        { value: 'alice', id: '', name: 'username', fieldType: 'T', designation: 'username' },
+        { value: 'fake-pw', id: '', name: 'password', fieldType: 'P', designation: 'password' },
+      ],
+      notesPlain: 'keep this note',
+      sections: [{
+        title: '',
+        fields: [{
+          title: 'passkey',
+          id: 'passkey_1',
+          value: { passkey: { key_type: 'ecdsa', user_handle: 'u1', credential_id: 'cred-123', rp_id: 'github.com', user_name: 'alice' } },
+        }],
+      }],
+    },
+  };
+  const r = read('x.1pux', zip({ 'export.data': JSON.stringify({ accounts: [{ vaults: [{ attrs: { name: 'Private' }, items: [item] }] }] }) }), 'onepassword-1pux');
+  assert.equal(r.items.length, 1);
+  assert.equal(r.items[0].notes, 'keep this note');
+  assert.match(r.warnings.join('\n'), /^1 item came in without its passkey/);
 });
 
 test('CSV: a file Excel saved again on Windows keeps its ü, ß and €', () => {

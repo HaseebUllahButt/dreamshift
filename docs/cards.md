@@ -41,7 +41,10 @@ happened. There is no pinned dock and no Questions column: the open card is the 
   `web/DecisionLook.tsx`. Past cards stay where they were in the chat; the message that only picked an option or a step
   is not shown again as a bubble (`cardAnswers`/`readAnswer`, `doneAnswers` in `web/dock.ts`); a written answer stays a
   message. Unfolded, a past question card shows its options with the pick ticked and the note below (`AskCard` in
-  `web/Chat.tsx`), a done card its summary, steps and to-dos (`DoneCard`).
+  `web/Chat.tsx`), a done card its summary, steps and to-dos (`DoneCard`). On the web, when the person's own pick or Send
+  takes the open card away (the focus or the click was on the card), the focus goes to that card's line instead of the
+  top of the page: the line, not its button, so ↵ still opens the reply box. A card the agent or a teammate
+  changes never moves it. The iPhone and Android do not do this yet.
 - **Open cards** (the same choice as in §1: the open questions, else a proposal, else the open done card; `web/dock.ts`)
   are the last thing in the stream, right above the reply box, whole: no height limit, no scroll of their own, no fold,
   no handle, no F key (`OpenCards` in `web/Dock.tsx`). Only ever one open card shows: no tabs, no "1 of 2". The number keys and the reply box
@@ -125,7 +128,8 @@ up as one **decision stack** instead (the `decisions` tool, `server/tools.ts`; r
   under the context.
 - **To the agent:** picks go out 5 s after the newest one (`GRACE_MS`), at most 15 s after the oldest waiting one
   (`BUNDLE_MAX_MS`), several in one message (`decisionsText`), as Dreamshift's own message: live into a running turn
-  (Claude Code), else it starts the next turn (Codex and Antigravity get it at the turn's end). The chat shows its first
+  (Claude Code), else it starts the next turn (Codex and Antigravity get it at the turn's end). A pick goes out even when
+  the agent set the card's status in that time: it may still act on the answer before it. The chat shows its first
   line, "Decisions: pr-2059 Merge · …". Each card's block names the picked option and, word for word, its description
   and reply when they say more than the label (bots put the approved text there, e.g. a Slack draft; the pick keeps
   the description, `StackDecision.description`). `Task.stackDue` keeps the time across a restart (`resumeStackFlushes`).
@@ -138,7 +142,7 @@ up as one **decision stack** instead (the `decisions` tool, `server/tools.ts`; r
   session or another model still knows the approved text; done and withdrawn cards one line each).
   `report_done` is refused while cards wait, run or a pick is not sent yet.
 - **Push:** the chat comes into Needs you once ("2 decisions wait: PR round 2"), not once per card.
-- Archive of a scheduled chat closes its waiting stack, like its open cards.
+- Archive of a scheduled chat closes its waiting stack, like its open cards. Undo and Restore open them again.
 
 ## Questions on a card
 

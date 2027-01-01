@@ -64,6 +64,14 @@ test('Codex: CLI context lines and exec runs left out', () => {
   assert.equal(readCodex([j({ type: 'session_meta', payload: { id: 'x', originator: 'codex_sdk_ts' } }), j({ type: 'response_item', payload: { type: 'message', role: 'user', content: 'hi' } })]), null)
 })
 
+test('Codex: the list of plugins it suggests is not the first message or the title', () => {
+  const user = (...texts) => j({ type: 'response_item', payload: { type: 'message', role: 'user', content: texts.map((text) => ({ type: 'input_text', text })) } })
+  const plugins = '<recommended_plugins>\nHere is a list of plugins that are available but not installed.\n\n- Notes (notes@remote)\n</recommended_plugins>'
+  const r = readCodex([j({ type: 'session_meta', payload: { id: 'x' } }), user(plugins, '<environment_context>x</environment_context>'), user('Add rate limits')])
+  assert.equal(r.meta.title, 'Add rate limits')
+  assert.deepEqual(r.messages.map((m) => m.text), ['Add rate limits'])
+})
+
 const emptyPage = '<external_codex_apps_open_page>{"page_id":null}</external_codex_apps_open_page>'
 
 test('Codex: only standalone empty page events are context', () => {
@@ -332,6 +340,17 @@ test('Claude Code: an incomplete newer copy does not block importing a listed se
   assert.equal((await showSession('claude', id, { home }))?.title, 'Login page')
 })
 
+test('Claude Code: a session larger than one string can hold comes in', async (t) => {
+  const home = fakeHome()
+  // What Node answers for a file over 512 MB, without writing one here.
+  const read = fs.readFileSync
+  t.mock.method(fs, 'readFileSync', (file, ...rest) => {
+    if (String(file).endsWith('.jsonl')) throw Object.assign(new Error('Cannot create a string longer than 0x1fffffe8 characters'), { code: 'ERR_STRING_TOO_LONG' })
+    return read(file, ...rest)
+  })
+  assert.deepEqual((await showSession('claude', 'aaaaaaaa-1111', { home }))?.messages.map((m) => m.text), ['Build the login page', 'On it.\n\nDone.'])
+})
+
 test('a title or message cut at its limit never ends in half an emoji', async () => {
   const at = new Date().toISOString()
   const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
@@ -372,6 +391,21 @@ test('Claude Code: background task notes and command output are not the person\'
   ], 'aaaaaaaa-1111')
   assert.deepEqual(r.messages.map((m) => m.text), ['Fix the login test'])
   assert.equal(r.meta.title, 'Fix the login test')
+})
+
+test('Claude Code: a message taken back with Esc or a rewind is left out, with its answers', () => {
+  const e = (uuid, parentUuid, type, content) => j({ type, uuid, parentUuid, entrypoint: 'cli', cwd: '/x', message: { role: type, content } })
+  const r = readClaude([
+    e('a', 'hook', 'user', 'Make the buton green'), // Esc before any answer, then sent again
+    e('b', 'hook', 'user', 'Make the button green'),
+    e('c', 'b', 'assistant', 'Done.'),
+    e('d', 'c', 'user', 'Now blue'), // rewound after the answer
+    e('e', 'd', 'assistant', 'It is blue.'),
+    e('f', 'c', 'user', 'Now red'),
+    e('g', 'f', 'assistant', 'It is red.'),
+  ], 'x')
+  assert.deepEqual(r.messages.map((m) => m.text), ['Make the button green', 'Done.', 'Now red', 'It is red.'])
+  assert.equal(r.meta.title, 'Make the button green')
 })
 
 test('Claude Code: the desktop app\'s reminders in front of a message are cut off and the person\'s words stay; its own notes are left out', () => {
